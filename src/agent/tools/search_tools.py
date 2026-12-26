@@ -138,7 +138,7 @@ def _handle_search_stock_news(stock_code: str, stock_name: str) -> dict:
     canonical_code = _canonical_search_code(stock_code)
     asset_type = _resolve_search_asset_type(stock_code)
 
-    if not service.is_available:
+    if not service.can_search_stock(query_code, query_name):
         return {"error": "No search engine available (no API keys configured)"}
 
     if _stock_run_cancelled():
@@ -238,7 +238,7 @@ def _handle_search_comprehensive_intel(stock_code: str, stock_name: str) -> dict
     canonical_code = _canonical_search_code(stock_code)
     asset_type = _resolve_search_asset_type(stock_code)
 
-    if not service.is_available:
+    if not service.can_search_stock(query_code, query_name):
         return {"error": "No search engine available (no API keys configured)"}
 
     if _stock_run_cancelled():

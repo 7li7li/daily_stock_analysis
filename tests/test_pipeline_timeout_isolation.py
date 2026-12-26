@@ -449,7 +449,7 @@ def test_agent_tool_observes_stock_cancellation_and_skips_writes_and_next_model(
     monkeypatch.setattr(search_tools, "_get_db", lambda: db)
     monkeypatch.setattr(
         search_tools, "_get_search_service",
-        lambda: SimpleNamespace(is_available=True, search_stock_news=search),
+        lambda: SimpleNamespace(can_search_stock=lambda *_: True, search_stock_news=search),
     )
     call = ToolCall("news", "search_stock_news", {"stock_code": "600519", "stock_name": "贵州茅台"})
     adapter = MagicMock()
@@ -534,7 +534,7 @@ def test_pipeline_reuses_completed_stock_slot_after_agent_tool_timeout(monkeypat
     monkeypatch.setattr(search_tools, "_get_db", lambda: db)
     monkeypatch.setattr(
         search_tools, "_get_search_service",
-        lambda: SimpleNamespace(is_available=True, search_stock_news=search),
+        lambda: SimpleNamespace(can_search_stock=lambda *_: True, search_stock_news=search),
     )
     call = ToolCall("news", "search_stock_news", {"stock_code": "600519", "stock_name": "贵州茅台"})
 

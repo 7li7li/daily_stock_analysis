@@ -18,10 +18,12 @@ import threading
 import time
 import unicodedata
 from abc import ABC, abstractmethod
+from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import List, Dict, Any, Optional, Tuple
+from html import unescape
 from itertools import cycle
 from urllib.parse import parse_qsl, unquote, urlparse
 import requests
@@ -34,6 +36,7 @@ from tenacity import (
     before_sleep_log,
 )
 
+from data_provider import akshare_stock_news
 from data_provider.us_index_mapping import is_us_index_code
 from src.config import (
     NEWS_STRATEGY_WINDOWS,
@@ -2554,7 +2557,7 @@ class SearchService:
                 logger.info("Enabled SearXNG public instance auto-discovery mode")
 
         if not self._providers:
-            logger.warning("No search capability configured; news search will be unavailable")
+            logger.info("No web search configured; A-share analysis can use AkShare")
 
         # In-memory search result cache: {cache_key: (timestamp, SearchResponse)}
         self._cache: Dict[str, Tuple[float, 'SearchResponse']] = {}
@@ -2742,6 +2745,99 @@ class SearchService:
     def is_available(self) -> bool:
         """检查是否有可用的搜索引擎"""
         return any(p.is_available for p in self._providers)
+
+    @classmethod
+    def _free_stock_code(cls, code: str, name: str) -> Optional[str]:
+        from data_provider.base import normalize_stock_code
+        from src.services.stock_list_parser import ParseStatus, parse_analysis_target
+
+        normalized = normalize_stock_code(code or "")
+        if not re.fullmatch(r"(?:00|30|60|68|43|82|83|87|88|92)[0-9]{4}", normalized):
+            return None
+        if cls.is_index_or_etf(normalized, name) or parse_analysis_target(code).asset_type != ParseStatus.STOCK:
+            return None
+        return normalized
+
+    def can_search_stock(self, code: str, name: str) -> bool:
+        return self.is_available or self._free_stock_code(code, name) is not None
+
+    def _akshare_stock_response(self, code: str, *, announcements: bool, days: int) -> SearchResponse:
+        provider = "CNInfo" if announcements else "EastMoney"
+        end = datetime.now().date()
+        start = end - timedelta(days=days - 1)
+        scope = f"{code} {'公司披露' if announcements else '媒体新闻'} {start} 至 {end}"
+        if announcements:
+            scope += "（监管事项限公司已披露的公告）"
+        cache_key = self._cache_key(f"akshare:{provider}:{scope}", 0, days)
+        started = time.monotonic()
+        owner, event, cache_hit = False, None, False
+        try:
+            cached, owner, event, _ = self._get_cached_or_wait_for_reservation(
+                cache_key, deadline=started + akshare_stock_news.FETCH_BUDGET_SECONDS,
+            )
+            if cached is not None:
+                response = cached
+                cache_hit = True
+            else:
+                items = []
+                if announcements:
+                    frame = akshare_stock_news.fetch_stock_announcements(code, start, end)
+                    for row in frame.to_dict("records"):
+                        if row["代码"] != code:
+                            raise ValueError("CNInfo returned an unexpected stock code")
+                        title = unescape(re.sub(r"<\/?em>", "", row["公告标题"]))
+                        items.append(SearchResult(title, "", row["公告链接"], provider, row["公告时间"]))
+                else:
+                    frame = akshare_stock_news.fetch_stock_news(code)
+                    for row in frame.to_dict("records"):
+                        items.append(SearchResult(row["新闻标题"], row["新闻内容"], row["新闻链接"],
+                                                  row["文章来源"], row["发布时间"]))
+                response = self._filter_news_response(
+                    SearchResponse(scope, items, provider), search_days=days,
+                    max_results=len(items), log_scope=f"{code}:{provider}",
+                )
+                raise_if_stock_cancelled()
+                response.mark_retrieved()
+                self._put_cache(cache_key, response)
+        except CancelledError:
+            raise
+        except Exception as exc:
+            error = type(exc).__name__
+            if isinstance(exc, requests.HTTPError) and exc.response is not None:
+                error = f"HTTP {exc.response.status_code}"
+            logger.warning("AkShare %s request failed for %s: %s", provider, code, error)
+            response = SearchResponse(scope, [], provider, success=False, error_message=error)
+        finally:
+            if owner and event is not None:
+                self._release_cache_fill(cache_key, event)
+        self._record_news_search_run(
+            provider=provider, operation="akshare_announcements" if announcements else "akshare_stock_news",
+            success=response.success, latency_ms=self._elapsed_ms(started), record_count=len(response.results),
+            cache_hit=cache_hit, error_message=response.error_message,
+        )
+        return response
+
+    def _akshare_stock_intel(self, code: str, name: str, *, include_media: bool) -> Dict[str, SearchResponse]:
+        filings = self._akshare_stock_response(code, announcements=True, days=akshare_stock_news.LOOKBACK_DAYS)
+        groups = {"announcements": [], "risk_check": [], "earnings": []}
+        for item in sorted(filings.results, key=lambda item: item.published_date or "", reverse=True):
+            if re.search(r"减持|问询函|关注函|监管函|警示函|监管措施|违规|立案|处罚|纪律处分", item.title):
+                groups["risk_check"].append(item)
+            elif re.search(r"业绩预告|业绩快报|业绩预警|盈利预警|预亏", item.title):
+                groups["earnings"].append(item)
+            else:
+                groups["announcements"].append(item)
+        results = {
+            dimension: SearchResponse(filings.query, items[:3], filings.provider)
+            for dimension, items in groups.items()
+        } if filings.success else {"announcements": filings}
+        if include_media:
+            media = self._akshare_stock_response(code, announcements=False, days=self._effective_news_window_days())
+            ranked = self._rank_news_response(media, stock_code=code, stock_name=name, prefer_chinese=True,
+                                              max_results=len(media.results), log_scope=f"{code}:EastMoney")
+            admitted = self._filter_ranked_news_for_context(ranked, log_scope=f"{code}:EastMoney")
+            results["latest_news"] = self._limit_search_response(admitted, max_results=3)
+        return results
 
     def _cache_key(self, query: str, max_results: int, days: int) -> str:
         """Build a cache key from query parameters."""
@@ -4283,6 +4379,26 @@ class SearchService:
         Returns:
             SearchResponse 对象
         """
+        free_code = None if self.is_available or focus_keywords else self._free_stock_code(stock_code, stock_name)
+        if free_code is not None:
+            intel = self._akshare_stock_intel(free_code, stock_name, include_media=True)
+            order = ("risk_check", "earnings", "latest_news", "announcements")
+            ordered = [intel[key] for key in order if key in intel]
+            evidence = [
+                response.results[index]
+                for index in range(3)
+                for response in ordered
+                if index < len(response.results)
+            ]
+            failures = [response.provider for response in ordered if not response.success]
+            scope = "；".join(dict.fromkeys(response.query for response in ordered))
+            if failures:
+                scope += f"；检索失败：{', '.join(failures)}"
+            return SearchResponse(
+                scope, evidence[:max(0, max_results)], "AkShare", success=bool(evidence) or not failures,
+                error_message=", ".join(failures) or None,
+            )
+
         # 策略窗口优先：ultra_short/short/medium/long = 1/3/7/30 天，
         # 并统一受 NEWS_MAX_AGE_DAYS 上限约束。
         search_days = self._effective_news_window_days()
@@ -4660,6 +4776,10 @@ class SearchService:
         Returns:
             {维度名称: SearchResponse} 字典
         """
+        free_code = None if self.is_available else self._free_stock_code(stock_code, stock_name)
+        if free_code is not None and max_searches > 0:
+            return self._akshare_stock_intel(free_code, stock_name, include_media=max_searches > 1)
+
         results = {}
         search_count = 0
 
@@ -4936,6 +5056,8 @@ class SearchService:
             dim_desc = dim_labels.get(dim_name, dim_name)
             
             lines.append(f"\n{dim_desc} (来源: {resp.provider}):")
+            if resp.provider in {"CNInfo", "EastMoney"}:
+                lines.append(f"  查询范围：{resp.query}")
             if resp.success and resp.results:
                 # 增加显示条数
                 for i, r in enumerate(resp.results[:4], 1):
@@ -4959,7 +5081,10 @@ class SearchService:
                     lines.append(f"  {i}. {r.title}{date_str}")
                     # 如果摘要太短，可能信息量不足
                     snippet = r.snippet[:150] if len(r.snippet) > 20 else r.snippet
-                    lines.append(f"     {snippet}...")
+                    if snippet or resp.provider not in {"CNInfo", "EastMoney"}:
+                        lines.append(f"     {snippet}...")
+                    if resp.provider in {"CNInfo", "EastMoney"} and r.url:
+                        lines.append(f"     原文：{r.url}")
                     if r.relevance_category or r.relevance_reasons:
                         relevance_parts = []
                         if r.relevance_category:

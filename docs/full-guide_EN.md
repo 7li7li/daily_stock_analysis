@@ -185,9 +185,7 @@ To get started quickly, you need at minimum:
 1. **AI Model**: Follow the [LLM Config Guide](LLM_CONFIG_GUIDE_EN.md) (`MODELFLARE_KEY` / `LLM_CHANNELS`), or use `GEMINI_API_KEY`, `OPENAI_API_KEY`, or `AIHUBMIX_KEY`
 2. **Notification Channel**: At least one, e.g., `WECHAT_WEBHOOK_URL` or `EMAIL_SENDER` + `EMAIL_PASSWORD`
 3. **Stock List**: `STOCK_LIST` (required)
-4. **Search API**: `SERPAPI_API_KEYS`, `TAVILY_API_KEYS`, or `ANSPIRE_API_KEYS`
-
-> Configure these 4 items and you're ready to go!
+4. **Search API (optional)**: Configure `SERPAPI_API_KEYS`, `TAVILY_API_KEYS`, or `ANSPIRE_API_KEYS` if needed. Without web search, mainland A-share company analysis uses AkShare for news and disclosures.
 
 ### 3. Enable Actions
 
@@ -344,6 +342,10 @@ For the notification baseline, diagnostics, and deployment notes, see [Notificat
 > Supplement: When `FEISHU_APP_ID`, `FEISHU_APP_SECRET`, and `FEISHU_CHAT_ID` are all configured, they enable the Feishu App Bot active notification channel without relying on group webhooks. `FEISHU_RECEIVE_ID_TYPE` defaults to `chat_id`; set it to `open_id` for P2P delivery. This uses the Feishu OpenAPI Bot session route, which is independent of the group webhook path.
 
 ### Search Service Configuration
+
+When no web search engine is configured, standard analysis and Agent news tools look up mainland A-share companies by ticker through AkShare, without an API key. CNInfo provides a 45-calendar-day window for company disclosures, including shareholder sell-downs, earnings forecasts, and disclosed regulatory matters, with source links. EastMoney supplements the disclosures with media coverage within the configured news freshness window. For regulatory matters beyond company disclosures, consult the exchange or regulator's published records.
+
+Each upstream is accessed serially, with at least 2.5 seconds between request starts in each process. On HTTP 429, the source cools down for the duration in `Retry-After`, or for 30 seconds if the header is absent. Configured web search engines continue to use their existing routing.
 
 | Variable | Description | Required |
 |--------|------|:----:|

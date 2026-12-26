@@ -420,6 +420,37 @@ class PipelineCapabilityMatrixTestCase(unittest.TestCase):
         )
 
 
+class PipelineStockNewsTestCase(unittest.TestCase):
+    def test_a_share_without_search_keys_uses_disclosure_in_analysis(self) -> None:
+        from datetime import date
+
+        import pandas as pd
+
+        from data_provider import akshare_stock_news
+        from src.search_service import SearchService
+
+        pipeline = _analysis_pipeline("600519", "贵州茅台")
+        pipeline.search_service = SearchService()
+        pipeline.fetcher_manager.get_stock_name.return_value = "贵州茅台"
+        pipeline.analyzer.analyze.return_value = _analysis_result("600519", "贵州茅台", "analysis:litellm")
+        url = "https://www.cninfo.com.cn/disclosure/example"
+        filings = pd.DataFrame([{
+            "代码": "600519", "公告标题": "股东减持计划公告",
+            "公告时间": date.today().isoformat(), "公告链接": url,
+        }])
+        with patch.object(akshare_stock_news, "fetch_stock_announcements", return_value=filings), \
+                patch.object(akshare_stock_news, "fetch_stock_news", return_value=pd.DataFrame()):
+            result = pipeline.analyze_stock("600519", ReportType.SIMPLE, "q-free-disclosures")
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result.news_result_count, 1)
+        self.assertTrue(result.news_evidence_present)
+        prompt_context = pipeline.analyzer.analyze.call_args.kwargs["news_context"]
+        self.assertIn("股东减持计划公告", prompt_context)
+        self.assertIn(url, prompt_context)
+        self.assertEqual(pipeline.db.save_news_intel.call_args.kwargs["dimension"], "risk_check")
+
+
 class PipelineSniperSanityTestCase(unittest.TestCase):
     @patch("src.agent.factory.build_agent_executor")
     def test_final_buy_action_checks_secondary_entry_before_history_save(self, build_executor) -> None:

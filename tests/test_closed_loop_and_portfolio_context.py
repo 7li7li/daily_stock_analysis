@@ -348,7 +348,7 @@ def test_orchestrator_and_base_agent_never_send_sensitive_portfolio_fields_to_ll
     pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
     pipeline.config = mock_cfg
     pipeline.db = isolated_db
-    pipeline.search_service = SimpleNamespace(is_available=False)
+    pipeline.search_service = SimpleNamespace(is_available=False, can_search_stock=lambda *_: False)
     pipeline.social_sentiment_service = None
     pipeline.intelligence_service = None
     pipeline.analysis_skills = None

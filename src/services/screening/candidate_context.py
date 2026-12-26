@@ -14,6 +14,8 @@ from pathlib import Path
 import pandas as pd
 import requests
 
+from data_provider import akshare_stock_news
+
 _NEGATIVE_EVENT_KEYWORDS = {
     "减持": ("减持", "拟减持", "被动减持"),
     "监管": ("处罚", "立案", "监管函", "问询函", "警示函", "调查"),
@@ -210,9 +212,7 @@ def _collect_candidate_context_row(
 
 
 def fetch_stock_news_summary(code: str, *, limit: int = 3) -> str:
-    import akshare as ak
-
-    df = ak.stock_news_em(symbol=str(code).zfill(6))
+    df = akshare_stock_news.fetch_stock_news(str(code).zfill(6))
     if df is None or df.empty:
         return ""
     items = []
@@ -227,16 +227,9 @@ def fetch_stock_news_summary(code: str, *, limit: int = 3) -> str:
 
 
 def fetch_stock_announcement_summary(code: str, *, limit: int = 3) -> str:
-    import akshare as ak
-
-    end = datetime.now().strftime("%Y%m%d")
-    start = (datetime.now() - timedelta(days=45)).strftime("%Y%m%d")
-    df = ak.stock_zh_a_disclosure_report_cninfo(
-        symbol=str(code).zfill(6),
-        market="沪深京",
-        start_date=start,
-        end_date=end,
-    )
+    end = datetime.now().date()
+    start = end - timedelta(days=akshare_stock_news.LOOKBACK_DAYS - 1)
+    df = akshare_stock_news.fetch_stock_announcements(str(code).zfill(6), start, end)
     if df is None or df.empty:
         return ""
     items = []

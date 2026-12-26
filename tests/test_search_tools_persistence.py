@@ -34,7 +34,7 @@ class SearchToolsPersistenceTest(unittest.TestCase):
     def test_search_stock_news_persists_successful_response(self) -> None:
         response = _response("贵州茅台 600519 latest news")
         service = SimpleNamespace(
-            is_available=True,
+            can_search_stock=lambda *_: True,
             search_stock_news=MagicMock(return_value=response),
         )
         db = SimpleNamespace(save_news_intel=MagicMock(return_value=1))
@@ -57,7 +57,7 @@ class SearchToolsPersistenceTest(unittest.TestCase):
         latest = _response("latest")
         failed = _response("risk", success=False)
         service = SimpleNamespace(
-            is_available=True,
+            can_search_stock=lambda *_: True,
             search_comprehensive_intel=MagicMock(
                 return_value={"latest_news": latest, "risk_check": failed}
             ),
@@ -83,7 +83,7 @@ class SearchToolsPersistenceTest(unittest.TestCase):
     def test_index_news_search_uses_name_only_and_persists_canonical_code(self) -> None:
         response = _response("红利低波100 最新消息")
         service = SimpleNamespace(
-            is_available=True,
+            can_search_stock=lambda *_: True,
             search_stock_news=MagicMock(return_value=response),
         )
         db = SimpleNamespace(save_news_intel=MagicMock(return_value=1))
@@ -108,7 +108,7 @@ class SearchToolsPersistenceTest(unittest.TestCase):
     def test_index_comprehensive_search_uses_name_only(self) -> None:
         latest = _response("上证50 最新消息")
         service = SimpleNamespace(
-            is_available=True,
+            can_search_stock=lambda *_: True,
             search_comprehensive_intel=MagicMock(
                 return_value={"latest_news": latest}
             ),
@@ -138,7 +138,7 @@ class SearchToolsPersistenceTest(unittest.TestCase):
     def test_persistence_failure_keeps_search_result(self) -> None:
         response = _response("贵州茅台 600519 latest news")
         service = SimpleNamespace(
-            is_available=True,
+            can_search_stock=lambda *_: True,
             search_stock_news=MagicMock(return_value=response),
         )
         db = SimpleNamespace(save_news_intel=MagicMock(side_effect=RuntimeError("db locked")))
@@ -151,7 +151,7 @@ class SearchToolsPersistenceTest(unittest.TestCase):
         self.assertEqual(result["results_count"], 1)
 
     def test_unavailable_or_failed_search_does_not_persist(self) -> None:
-        unavailable = SimpleNamespace(is_available=False)
+        unavailable = SimpleNamespace(can_search_stock=lambda *_: False)
         db = SimpleNamespace(save_news_intel=MagicMock())
         with patch("src.agent.tools.search_tools._get_search_service", return_value=unavailable), \
              patch("src.agent.tools.search_tools._get_db", return_value=db):
@@ -161,7 +161,7 @@ class SearchToolsPersistenceTest(unittest.TestCase):
         db.save_news_intel.assert_not_called()
 
         failed = SimpleNamespace(
-            is_available=True,
+            can_search_stock=lambda *_: True,
             search_stock_news=MagicMock(return_value=_response("latest", success=False)),
         )
         with patch("src.agent.tools.search_tools._get_search_service", return_value=failed), \

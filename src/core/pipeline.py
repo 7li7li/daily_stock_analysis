@@ -556,7 +556,7 @@ class StockAnalysisPipeline:
         elif self.search_service.is_available:
             logger.info("Search service enabled")
         else:
-            logger.warning("Search service disabled (search not configured)")
+            logger.info("Using AkShare for A-share news and disclosures without web search")
 
         # 初始化社交舆情服务（仅美股，可选）
         try:
@@ -1023,7 +1023,8 @@ class StockAnalysisPipeline:
             )
             news_result_count: Optional[int] = None
             self._emit_progress(46, f"{stock_name}：正在检索新闻与舆情")
-            if self.search_service is not None and self.search_service.is_available:
+            search_code = "" if is_index else code
+            if self.search_service is not None and self.search_service.can_search_stock(search_code, stock_name):
                 logger.info(f"{log_stock_name}({code}) starting multi-dimensional intelligence search...")
 
                 # 检索已发起：此后即使一条都没拿到，也是「执行了但零命中」而非
@@ -1037,7 +1038,7 @@ class StockAnalysisPipeline:
                 if _is_current_stock_cancelled():
                     return None
                 intel_results = self.search_service.search_comprehensive_intel(
-                    stock_code=("" if is_index else code),
+                    stock_code=search_code,
                     stock_name=stock_name,
                     max_searches=5
                 )
@@ -2225,7 +2226,7 @@ class StockAnalysisPipeline:
                 result.news_result_count = news_evidence.resolve(
                     search_available=bool(
                         self.search_service is not None
-                        and self.search_service.is_available
+                        and self.search_service.can_search_stock("" if is_index else code, stock_name)
                     ),
                 )
                 # 与普通路径同样按来源逐个登记：Agent 运行期自己搜到的条数、注入的

@@ -4224,7 +4224,7 @@ class Config:
         if not self.has_search_capability_enabled():
             issues.append(ConfigIssue(
                 severity="info",
-                message="未配置搜索引擎能力 (Bocha/MiniMax/Tavily/Brave/SerpAPI/SearXNG)，新闻搜索功能将不可用",
+                message="未配置网页搜索引擎，A 股个股可通过 AkShare 查询公告和新闻",
                 field="BOCHA_API_KEYS",
             ))
 

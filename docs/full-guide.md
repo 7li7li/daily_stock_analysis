@@ -212,9 +212,7 @@ daily_stock_analysis/
 1. **AI 模型**：按 [LLM 配置指南](LLM_CONFIG_GUIDE.md) 配置 `MODELFLARE_KEY` / `LLM_CHANNELS`，或使用 `GEMINI_API_KEY`、`OPENAI_API_KEY`、`AIHUBMIX_KEY` 等
 2. **通知渠道**：至少配置一个，如 `WECHAT_WEBHOOK_URL` 或 `EMAIL_SENDER` + `EMAIL_PASSWORD`
 3. **股票列表**：`STOCK_LIST`（必填）
-4. **搜索 API**：`SERPAPI_API_KEYS`、`TAVILY_API_KEYS` 或 `ANSPIRE_API_KEYS`
-
-> 💡 配置完以上 4 项即可开始使用！
+4. **搜索 API（可选）**：可配置 `SERPAPI_API_KEYS`、`TAVILY_API_KEYS` 或 `ANSPIRE_API_KEYS`。未配置网页搜索时，A 股个股通过 AkShare 取新闻和公告。
 
 ### 3. 启用 Actions
 
@@ -380,6 +378,10 @@ daily_stock_analysis/
 > 补充：若同时配置 `FEISHU_APP_ID`、`FEISHU_APP_SECRET` 和 `FEISHU_CHAT_ID`，则可启用飞书 App Bot 主动通知渠道，无需 Webhook 即可主动向指定 chat 或用户推送；`FEISHU_RECEIVE_ID_TYPE` 默认 `chat_id`，私聊时改为 `open_id`。该方式走飞书 OpenAPI Bot 会话，与群 Webhook 是两条独立链路。
 
 ### 搜索服务配置
+
+未配置网页搜索引擎时，A 股个股的普通分析和 Agent 新闻工具会通过 AkShare 按股票代码查询，不需要 API Key。巨潮资讯提供最近 45 个自然日的公司披露，报告区分减持、业绩预告和公司披露的监管事项，并提供原文链接。东方财富补充媒体新闻，使用下方的新闻时效窗口。监管结果仅覆盖查到的公司披露，交易所问询、纪律处分和证监会处罚仍须以对应机构的公开记录为准。
+
+两个上游分别串行限速，同一进程内每隔至少 2.5 秒发起一次请求。收到 HTTP 429 时按上游返回的等待时间冷却，未提供时冷却 30 秒。设置了可用的网页搜索引擎后，仍按原有顺序查询。
 
 | 变量名 | 说明 | 必填 |
 |--------|------|:----:|
