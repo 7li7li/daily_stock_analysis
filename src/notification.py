@@ -307,6 +307,11 @@ class NotificationService(
         检测所有已配置的渠道，推送时会向所有渠道发送
         """
         config = get_config()
+        try:
+            from src.saas import get_effective_notification_config
+            config = get_effective_notification_config(config)
+        except Exception as exc:
+            logger.warning("Failed to load account notification configuration: %s", exc)
         self._config = config
         self._source_message = source_message
         self._context_channels: List[str] = []

@@ -27,7 +27,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional, Union, Dict, Any
 
-from fastapi import APIRouter, HTTPException, Depends, Query, Body
+from fastapi import APIRouter, HTTPException, Depends, Query, Body, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from api.deps import get_config_dep
@@ -106,6 +106,14 @@ from src.utils.data_processing import (
     extract_realtime_detail_fields,
 )
 from src.utils.market_review_region import normalize_market_review_region_lenient
+from src.saas import (
+    current_user_id,
+    get_concurrent_task_limit,
+    release_usage,
+    require_active_subscription,
+    reserve_usage,
+    saas_enabled,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -346,6 +354,7 @@ def _resolve_analysis_input(raw_value: str):
 )
 def trigger_analysis(
         request: AnalyzeRequest,
+        http_request: Request = None,
         config: Config = Depends(get_config_dep)
 ) -> Union[AnalysisResultResponse, JSONResponse]:
     """
@@ -380,6 +389,17 @@ def trigger_analysis(
 
     if not stock_codes:
         raise api_error(400, "validation_error", "必须提供 stock_code 或 stock_codes 参数")
+
+    requested_task_count = len([code for code in stock_codes if str(code or "").strip()])
+    user_id = None
+    if saas_enabled():
+        user = getattr(getattr(http_request, "state", None), "saas_user", None)
+        if user is None:
+            raise api_error(401, "unauthorized", "Login required")
+        require_active_subscription(user.id)
+        user_id = user.id
+    else:
+        user_id = None
 
     # Limit the number of non-blank raw tokens BEFORE resolution. Rejected and
     # duplicate tokens must also count toward the cap, otherwise a request that
@@ -446,10 +466,28 @@ def trigger_analysis(
             code, target = rejected_entries[0]
             reason = target.unsupported_reason or f"不支持的目标: {code}"
             raise api_error(400, "validation_error", reason)
-        return _handle_sync_analysis(stock_codes[0], request, analysis_target=unique_targets[0] if unique_targets else None)
+        from src.saas import usage_reservation_context
+        user_token = None
+        if user_id:
+            from src.saas import set_current_user
+            user_token = set_current_user(user_id)
+        try:
+            with usage_reservation_context(user_id, uuid.uuid4().hex):
+                return _handle_sync_analysis(
+                    stock_codes[0], request,
+                    analysis_target=unique_targets[0] if unique_targets else None,
+                    send_notification=True,
+                )
+        finally:
+            if user_token is not None:
+                from src.saas import reset_current_user
+                reset_current_user(user_token)
 
     # Async mode submits one task per stock.
-    return _handle_async_analysis_batch(stock_codes, request, analysis_targets=unique_targets, rejected_entries=rejected_entries)
+    return _handle_async_analysis_batch(
+        stock_codes, request, analysis_targets=unique_targets, rejected_entries=rejected_entries,
+        user_id=user_id,
+    )
 
 
 def _handle_async_analysis_batch(
@@ -457,6 +495,7 @@ def _handle_async_analysis_batch(
     request: AnalyzeRequest,
     analysis_targets: Optional[list] = None,
     rejected_entries: Optional[list] = None,
+    user_id: Optional[str] = None,
 ) -> JSONResponse:
     """
     Handle asynchronous analysis requests, including batch submission.
@@ -507,8 +546,34 @@ def _handle_async_analysis_batch(
     # 的既有 kwargs 契约不变。
     if analysis_targets is not None and any(t is not None for t in analysis_targets):
         submit_kwargs["analysis_targets"] = analysis_targets
+    reservations = []
+    if user_id:
+        from src.saas import reserve_usage
+        try:
+            for _ in stock_codes:
+                reservations.append(reserve_usage(user_id, f"batch:{uuid.uuid4().hex}"))
+        except Exception:
+            from src.saas import release_usage
+            for reservation_id in reservations:
+                release_usage(reservation_id)
+            raise
+        submit_kwargs["user_id"] = user_id
+        submit_kwargs["usage_reservation_ids"] = list(reservations)
 
-    accepted_tasks, duplicate_errors = task_queue.submit_tasks_batch(**submit_kwargs)
+    try:
+        accepted_tasks, duplicate_errors = task_queue.submit_tasks_batch(**submit_kwargs)
+    except Exception:
+        if user_id:
+            from src.saas import release_usage
+            for reservation_id in reservations:
+                release_usage(reservation_id)
+        raise
+    if user_id and reservations:
+        from src.saas import release_usage
+        assigned = {task.usage_reservation_id for task in accepted_tasks}
+        for reservation_id in reservations:
+            if reservation_id not in assigned:
+                release_usage(reservation_id)
 
     accepted = [
         BatchTaskAcceptedItem(
@@ -588,6 +653,8 @@ def _handle_sync_analysis(
     stock_code: str,
     request: AnalyzeRequest,
     analysis_target: Optional[Any] = None,
+    send_notification: Optional[bool] = None,
+    user_id: Optional[str] = None,
 ) -> AnalysisResultResponse:
     """
     处理同步分析请求
@@ -598,6 +665,10 @@ def _handle_sync_analysis(
     from src.services.analysis_service import AnalysisService
     
     query_id = uuid.uuid4().hex
+    from src.saas import current_usage_reservation, reset_current_user, set_current_user, set_usage_reservation
+
+    user_token = set_current_user(user_id) if user_id else None
+    reservation_token = set_usage_reservation(current_usage_reservation()) if user_id else None
     
     try:
         service = AnalysisService()
@@ -606,7 +677,10 @@ def _handle_sync_analysis(
             report_type=request.report_type,
             force_refresh=request.force_refresh,
             query_id=query_id,
-            send_notification=getattr(request, "notify", True),
+            send_notification=(
+                getattr(request, "notify", True)
+                if send_notification is None else send_notification
+            ),
             skills=getattr(request, "skills", None),
             analysis_phase=request.analysis_phase,
             report_language=getattr(request, "report_language", None),
@@ -648,6 +722,12 @@ def _handle_sync_analysis(
     except Exception as e:
         logger.error(f"Analysis failed: {e}", exc_info=True)
         raise api_error(500, "internal_error", f"分析过程发生错误: {str(e)}")
+    finally:
+        if reservation_token is not None:
+            from src.saas import reset_usage_reservation
+            reset_usage_reservation(reservation_token)
+        if user_token is not None:
+            reset_current_user(user_token)
 
 
 # ============================================================
@@ -667,18 +747,31 @@ def _handle_sync_analysis(
     description="提交一个后台大盘复盘任务，复用 CLI 的大盘复盘运行时装配并保存报告。该人工触发入口不按交易日检查跳过；接口内部仅提供进程内/单机防重，如多实例（多 Worker/多容器）部署，需结合外部幂等机制避免重复触发。",
 )
 def trigger_market_review(
+    http_request: Request = None,
     request: Optional[MarketReviewRequest] = Body(None),
     config: Config = Depends(get_config_dep),
 ) -> MarketReviewAccepted:
     """Trigger market review from Web/API without blocking the request."""
     request = request or MarketReviewRequest()
+    if saas_enabled() and getattr(getattr(http_request, "state", None), "saas_user", None) is None:
+        raise api_error(401, "unauthorized", "Login required")
+    from src.saas import require_active_subscription, usage_reservation_context
+
+    user = getattr(getattr(http_request, "state", None), "saas_user", None)
+    user_id = user.id if user is not None else None
+    if user_id:
+        require_active_subscription(user_id)
 
     runtime_config = _with_request_report_language(config, request.report_language)
     effective_region = request.region or (
         normalize_market_review_region_lenient(runtime_config.market_review_region) or "cn"
     )
 
-    lock_token = _try_acquire_market_review_lock(runtime_config)
+    lock_config = runtime_config
+    if user_id:
+        lock_config = copy.copy(runtime_config)
+        lock_config.database_path = f"{runtime_config.database_path}.{user_id}"
+    lock_token = _try_acquire_market_review_lock(lock_config)
     if lock_token is None:
         raise api_error(409, "duplicate_market_review", "大盘复盘正在执行中，请稍后再试")
 
@@ -692,18 +785,20 @@ def trigger_market_review(
             request.send_notification,
         )
         task = get_task_queue().submit_background_task(
-            lambda: _run_market_review_background(
+            lambda: _run_market_review_with_quota(
                 request.send_notification,
                 effective_region=effective_region,
                 lock_token=lock_token,
                 config=runtime_config,
                 query_id=task_id,
+                user_id=user_id,
             ),
             stock_code="market_review",
             stock_name="大盘复盘",
             message="大盘复盘任务已提交",
             task_id=task_id,
             region=effective_region,
+            user_id=user_id,
         )
     except Exception:
         _release_market_review_lock(lock_token)
@@ -717,6 +812,40 @@ def trigger_market_review(
         task_id=task.task_id,
         trace_id=_get_task_trace_id(task),
     )
+
+
+def _run_market_review_with_quota(
+    send_notification: bool,
+    *,
+    effective_region: str,
+    lock_token: str,
+    config: Config,
+    query_id: str,
+    user_id: Optional[str],
+):
+    from src.saas import usage_reservation_context
+    from src.saas import set_current_user, reset_current_user
+
+    token = set_current_user(user_id) if user_id else None
+    reservation_token = None
+    try:
+        with usage_reservation_context(user_id, query_id):
+            if user_id:
+                from src.saas import current_usage_reservation, set_usage_reservation
+                reservation_token = set_usage_reservation(current_usage_reservation())
+            return _run_market_review_background(
+                send_notification,
+                effective_region=effective_region,
+                lock_token=lock_token,
+                config=config,
+                query_id=query_id,
+            )
+    finally:
+        if reservation_token is not None:
+            from src.saas import reset_usage_reservation
+            reset_usage_reservation(reservation_token)
+        if token is not None:
+            reset_current_user(token)
 
 
 # ============================================================
@@ -733,6 +862,7 @@ def trigger_market_review(
     description="获取当前所有分析任务，可按状态筛选"
 )
 def get_task_list(
+    request: Request = None,
     status: Optional[str] = Query(
         None,
         description="筛选状态：pending, processing, completed, failed, cancel_requested, cancelled（支持逗号分隔多个）"
@@ -751,8 +881,10 @@ def get_task_list(
     """
     task_queue = get_task_queue()
     
-    # 获取所有任务
-    all_tasks = task_queue.list_all_tasks(limit=limit)
+    user = getattr(getattr(request, "state", None), "saas_user", None)
+    if saas_enabled() and user is None:
+        raise api_error(401, "unauthorized", "Login required")
+    all_tasks = task_queue.list_all_tasks(limit=limit, user_id=user.id if user is not None else None)
     
     # 状态筛选
     if status:
@@ -760,7 +892,7 @@ def get_task_list(
         all_tasks = [t for t in all_tasks if t.status.value in status_list]
     
     # 统计信息
-    stats = task_queue.get_task_stats()
+    stats = task_queue.get_task_stats(user_id=user.id if user is not None else None)
     
     # 转换为 Schema
     task_infos = [
@@ -807,7 +939,7 @@ def get_task_list(
     summary="任务状态 SSE 流",
     description="通过 Server-Sent Events 实时推送任务状态变化"
 )
-async def task_stream():
+async def task_stream(request: Request = None):
     """
     SSE 任务状态流
     
@@ -826,12 +958,15 @@ async def task_stream():
     async def event_generator():
         task_queue = get_task_queue()
         event_queue: asyncio.Queue = asyncio.Queue()
+        user = getattr(getattr(request, "state", None), "saas_user", None)
+        if saas_enabled() and user is None:
+            raise api_error(401, "unauthorized", "Login required")
         
         # 发送连接成功事件
         yield _format_sse_event("connected", {"message": "Connected to task stream"})
         
         # 发送当前进行中的任务
-        pending_tasks = task_queue.list_pending_tasks()
+        pending_tasks = task_queue.list_pending_tasks(user_id=user.id if user is not None else None)
         for task in pending_tasks:
             yield _format_sse_event("task_created", task.to_dict())
         
@@ -843,7 +978,8 @@ async def task_stream():
                 try:
                     # 等待事件，超时发送心跳
                     event = await asyncio.wait_for(event_queue.get(), timeout=30)
-                    yield _format_sse_event(event["type"], event["data"])
+                    if user is None or event.get("data", {}).get("user_id") == user.id:
+                        yield _format_sse_event(event["type"], event["data"])
                 except asyncio.TimeoutError:
                     # 心跳
                     yield _format_sse_event("heartbeat", {
@@ -886,17 +1022,25 @@ def _load_history_run_flow_by_query_id(
     code: Optional[str] = None,
     report_type: Optional[str] = None,
     fail_open: bool = False,
+    user_id: Optional[str] = None,
 ) -> Optional[RunFlowSnapshot]:
     try:
         from src.storage import DatabaseManager
         from src.services.history_service import HistoryService
 
         service = HistoryService(DatabaseManager.get_instance())
-        return service.resolve_and_get_run_flow(
-            query_id,
-            code=code,
-            report_type=report_type,
-        )
+        from src.saas import reset_current_user, set_current_user
+
+        token = set_current_user(user_id) if user_id else None
+        try:
+            return service.resolve_and_get_run_flow(
+                query_id,
+                code=code,
+                report_type=report_type,
+            )
+        finally:
+            if token is not None:
+                reset_current_user(token)
     except Exception as e:
         if fail_open:
             logger.debug(
@@ -919,7 +1063,7 @@ def _load_history_run_flow_by_query_id(
     summary="获取分析任务运行流",
     description="根据 task_id 查询任务数据流/信息流快照；活跃任务缺少诊断时返回骨架流。",
 )
-def get_task_run_flow(task_id: str) -> RunFlowSnapshot:
+def get_task_run_flow(task_id: str, request: Request = None) -> RunFlowSnapshot:
     """
     查询分析任务运行流。
 
@@ -927,7 +1071,16 @@ def get_task_run_flow(task_id: str) -> RunFlowSnapshot:
     to hydrate from persisted history diagnostics using the same task_id/query_id.
     """
     task_queue = get_task_queue()
-    task = task_queue.get_task(task_id)
+    user = getattr(getattr(request, "state", None), "saas_user", None)
+    if saas_enabled() and user is None:
+        raise api_error(401, "unauthorized", "Login required")
+    task = (
+        task_queue.get_task_for_user(task_id, user.id)
+        if saas_enabled() and user is not None
+        else task_queue.get_task(task_id)
+    )
+    if task is not None and saas_enabled() and (user is None or task.user_id != user.id):
+        task = None
 
     if task:
         if task.status == TaskStatusEnum.COMPLETED:
@@ -942,13 +1095,16 @@ def get_task_run_flow(task_id: str) -> RunFlowSnapshot:
                 code=task_stock_code,
                 report_type=task_report_type,
                 fail_open=True,
+                **({"user_id": user.id} if user is not None else {}),
             )
             if history_snapshot is not None:
                 return history_snapshot
         return build_task_run_flow_snapshot(task)
 
     try:
-        history_snapshot = _load_history_run_flow_by_query_id(task_id)
+        history_snapshot = _load_history_run_flow_by_query_id(
+            task_id, user_id=user.id if user is not None else None,
+        )
         if history_snapshot is not None:
             return history_snapshot
     except Exception as e:
@@ -1191,7 +1347,7 @@ def _build_task_analysis_result(task: Any) -> AnalysisResultResponse:
     summary="查询分析任务状态",
     description="根据 task_id 查询单个任务的状态"
 )
-def get_analysis_status(task_id: str) -> TaskStatus:
+def get_analysis_status(task_id: str, request: Request = None) -> TaskStatus:
     """
     查询分析任务状态
     
@@ -1208,7 +1364,16 @@ def get_analysis_status(task_id: str) -> TaskStatus:
     """
     # 1. 先从任务队列查询
     task_queue = get_task_queue()
-    task = task_queue.get_task(task_id)
+    user = getattr(getattr(request, "state", None), "saas_user", None)
+    if saas_enabled() and user is None:
+        raise api_error(401, "unauthorized", "Login required")
+    task = (
+        task_queue.get_task_for_user(task_id, user.id)
+        if saas_enabled() and user is not None
+        else task_queue.get_task(task_id)
+    )
+    if task is not None and saas_enabled() and (user is None or task.user_id != user.id):
+        task = None
     
     if task:
         result: Optional[AnalysisResultResponse] = None
@@ -1256,8 +1421,15 @@ def get_analysis_status(task_id: str) -> TaskStatus:
     # 2. 从数据库查询已完成的记录
     try:
         from src.storage import DatabaseManager
+        from src.saas import reset_current_user, set_current_user
+
+        user_token = set_current_user(user.id) if user is not None else None
         db = DatabaseManager.get_instance()
-        records = db.get_analysis_history(query_id=task_id, limit=1)
+        try:
+            records = db.get_analysis_history(query_id=task_id, limit=1)
+        finally:
+            if user_token is not None:
+                reset_current_user(user_token)
 
         if records:
             record = records[0]

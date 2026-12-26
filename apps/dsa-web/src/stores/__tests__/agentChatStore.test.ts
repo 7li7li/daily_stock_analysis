@@ -114,9 +114,9 @@ function detailState(generation: string | null, version: number, active: ActiveS
     session_state: { selected_skill_ids: skills } };
 }
 function acceptedState(requestId: string, generation: string, version: number,
-  active: ActiveStockContext | null, skills: string[] | null = []) {
+  active: ActiveStockContext | null, skills: string[] | null = [], sessionId = 'session-test') {
   return `data: ${JSON.stringify({ ...detailState(generation, version, active, skills),
-    type: 'accepted', backend: 'litellm', request_id: requestId })}\n`;
+    session_id: sessionId, type: 'accepted', backend: 'litellm', request_id: requestId })}\n`;
 }
 function openStream() {
   let controller!: ReadableStreamDefaultController<Uint8Array>;
@@ -391,6 +391,51 @@ describe('agentChatStore.startStream', () => {
     expect(state.selectedSkillIds).toEqual(['risk']);
     expect(state.loading).toBe(false);
     expect(agentApi.chatStream).toHaveBeenCalledTimes(1);
+  });
+
+  it('surfaces a SaaS pre-acceptance error for the server-scoped session', async () => {
+    vi.mocked(agentApi.chatStream).mockResolvedValue(createStreamResponse([
+      'data: {"type":"error","error_code":"request_not_accepted","message":"Agent request was not accepted","request_id":"saas-rejected","session_id":"user-1:session-test"}',
+    ]));
+
+    await useAgentChatStore.getState().startStream({ message: '分析 AAPL', request_id: 'saas-rejected' });
+
+    expect(useAgentChatStore.getState().chatError?.rawMessage).toBe('Agent request was not accepted');
+    expect(useAgentChatStore.getState().messages).toEqual([]);
+  });
+
+  it('localizes subscription quota errors returned before stream acceptance', async () => {
+    vi.mocked(agentApi.chatStream).mockResolvedValue(createStreamResponse([
+      'data: {"type":"error","error_code":"usage_limit_exceeded","status_code":429,"message":"Monthly model usage limit reached","request_id":"quota-rejected","session_id":"user-1:session-test"}',
+    ]));
+
+    await useAgentChatStore.getState().startStream({ message: '分析 AAPL', request_id: 'quota-rejected' });
+
+    expect(useAgentChatStore.getState().chatError).toMatchObject({
+      code: 'usage_limit_exceeded',
+      status: 429,
+      title: '本月模型用量已达套餐上限',
+      message: '当前订阅周期的模型用量已耗尽，请查看账户用量或联系管理员调整订阅。',
+    });
+  });
+
+  it('binds an accepted SaaS stream to the server-scoped session id', async () => {
+    let sessionAtAcceptance: string | undefined;
+    vi.mocked(agentApi.chatStream).mockResolvedValue(createStreamResponse([
+      acceptedState('saas-accepted', 'saas-generation', 1, stockA, [], 'user-1:session-test'),
+      'data: {"type":"done","success":true,"content":"answer","request_id":"saas-accepted","session_id":"user-1:session-test"}',
+    ]));
+
+    await useAgentChatStore.getState().startStream({ message: '分析 AAPL', request_id: 'saas-accepted' }, {
+      onAccepted: () => { sessionAtAcceptance = useAgentChatStore.getState().sessionId; },
+    });
+
+    expect(useAgentChatStore.getState()).toMatchObject({
+      sessionId: 'user-1:session-test',
+      messages: [{ role: 'user' }, { role: 'assistant', content: 'answer' }],
+    });
+    expect(sessionAtAcceptance).toBe('user-1:session-test');
+    expect(localStorage.getItem('dsa_chat_session_id')).toBe('user-1:session-test');
   });
 
   it('preserves the HTTP 400 retirement error, messages and Skill draft without a retry', async () => {

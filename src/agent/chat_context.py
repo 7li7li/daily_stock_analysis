@@ -354,11 +354,18 @@ def _build_visible_history_state(
         )
         usage = getattr(response, "usage", {}) or {}
         if should_persist_usage_telemetry(usage):
+            from src.saas import current_usage_reservation
+
             persist_llm_usage(
                 usage,
                 getattr(response, "model", "") or get_effective_agent_primary_model(config) or "unknown",
                 call_type="agent",
+                user_id=__import__("src.saas", fromlist=["current_user_id"]).current_user_id(),
             )
+            reservation_id = current_usage_reservation()
+            if reservation_id:
+                from src.saas import consume_usage
+                consume_usage(reservation_id, int(usage.get("total_tokens") or 0))
         if not saved:
             current = db.read_chat_session_snapshot(session_id)
             if current["session_generation"] != snapshot["session_generation"]:

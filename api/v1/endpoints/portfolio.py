@@ -7,7 +7,7 @@ import logging
 from datetime import date
 from typing import Optional
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile, Request
 from fastapi.responses import JSONResponse
 
 from api.v1.errors import api_error
@@ -44,6 +44,7 @@ from src.services.portfolio_service import (
     PortfolioOversellError,
     PortfolioService,
 )
+from src.saas import current_user_id, saas_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -79,15 +80,21 @@ def _serialize_import_record(item: dict) -> PortfolioImportTradeItem:
     responses={400: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
     summary="Create portfolio account",
 )
-def create_account(request: PortfolioAccountCreateRequest) -> PortfolioAccountItem:
+def create_account(body: PortfolioAccountCreateRequest, http_request: Request) -> PortfolioAccountItem:
+    user = getattr(getattr(http_request, "state", None), "saas_user", None)
+    if saas_enabled() and user is None:
+        raise api_error(401, "unauthorized", "Login required")
+    if user is not None:
+        from src.saas import require_active_subscription
+        require_active_subscription(user.id)
     service = PortfolioService()
     try:
         row = service.create_account(
-            name=request.name,
-            broker=request.broker,
-            market=request.market,
-            base_currency=request.base_currency,
-            owner_id=request.owner_id,
+            name=body.name,
+            broker=body.broker,
+            market=body.market,
+            base_currency=body.base_currency,
+            owner_id=(None if saas_enabled() else body.owner_id),
         )
         return PortfolioAccountItem(**row)
     except ValueError as exc:
@@ -103,11 +110,17 @@ def create_account(request: PortfolioAccountCreateRequest) -> PortfolioAccountIt
     summary="List portfolio accounts",
 )
 def list_accounts(
+    http_request: Request,
     include_inactive: bool = Query(False, description="Whether to include inactive accounts"),
 ) -> PortfolioAccountListResponse:
     service = PortfolioService()
     try:
+        if saas_enabled() and getattr(http_request.state, "saas_user", None) is None:
+            raise api_error(401, "unauthorized", "Login required")
         rows = service.list_accounts(include_inactive=include_inactive)
+        if saas_enabled():
+            owner_id = current_user_id()
+            rows = [row for row in rows if row.get("owner_id") == owner_id]
         return PortfolioAccountListResponse(accounts=[PortfolioAccountItem(**item) for item in rows])
     except Exception as exc:
         raise _internal_error("List accounts failed", exc)
@@ -119,18 +132,26 @@ def list_accounts(
     responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
     summary="Update portfolio account",
 )
-def update_account(account_id: int, request: PortfolioAccountUpdateRequest) -> PortfolioAccountItem:
+def update_account(account_id: int, body: PortfolioAccountUpdateRequest, request: Request) -> PortfolioAccountItem:
+    user = getattr(getattr(request, "state", None), "saas_user", None)
+    if saas_enabled() and user is None:
+        raise api_error(401, "unauthorized", "Login required")
+    if user is not None:
+        from src.saas import require_active_subscription
+        require_active_subscription(user.id)
     service = PortfolioService()
     try:
         updated = service.update_account(
             account_id,
-            name=request.name,
-            broker=request.broker,
-            market=request.market,
-            base_currency=request.base_currency,
-            owner_id=request.owner_id,
-            is_active=request.is_active,
+            name=body.name,
+            broker=body.broker,
+            market=body.market,
+            base_currency=body.base_currency,
+            owner_id=(None if saas_enabled() else body.owner_id),
+            is_active=body.is_active,
         )
+        if updated is not None and saas_enabled() and updated.get("owner_id") != current_user_id():
+            raise api_error(404, "not_found", f"Account not found: {account_id}")
         if updated is None:
             raise api_error(404, "not_found", f"Account not found: {account_id}")
         return PortfolioAccountItem(**updated)
@@ -147,9 +168,19 @@ def update_account(account_id: int, request: PortfolioAccountUpdateRequest) -> P
     responses={404: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
     summary="Deactivate portfolio account",
 )
-def delete_account(account_id: int):
+def delete_account(account_id: int, request: Request):
+    user = getattr(getattr(request, "state", None), "saas_user", None)
+    if saas_enabled() and user is None:
+        raise api_error(401, "unauthorized", "Login required")
+    if user is not None:
+        from src.saas import require_active_subscription
+        require_active_subscription(user.id)
     service = PortfolioService()
     try:
+        if saas_enabled():
+            account = service.repo.get_account(account_id, include_inactive=True)
+            if account is None or account.owner_id != current_user_id():
+                raise api_error(404, "not_found", f"Account not found: {account_id}")
         ok = service.deactivate_account(account_id)
         if not ok:
             raise api_error(404, "not_found", f"Account not found: {account_id}")
@@ -166,9 +197,15 @@ def delete_account(account_id: int):
     responses={400: {"model": ErrorResponse}, 409: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
     summary="Record trade event",
 )
-def create_trade(request: PortfolioTradeCreateRequest) -> PortfolioEventCreatedResponse:
+def create_trade(request: PortfolioTradeCreateRequest, http_request: Request) -> PortfolioEventCreatedResponse:
     service = PortfolioService()
     try:
+        user = getattr(getattr(http_request, "state", None), "saas_user", None)
+        if saas_enabled() and user is None:
+            raise api_error(401, "unauthorized", "Login required")
+        if user is not None:
+            from src.saas import require_active_subscription
+            require_active_subscription(user.id)
         data = service.record_trade(
             account_id=request.account_id,
             symbol=request.symbol,
@@ -203,6 +240,7 @@ def create_trade(request: PortfolioTradeCreateRequest) -> PortfolioEventCreatedR
     summary="List trade events",
 )
 def list_trades(
+    http_request: Request,
     account_id: Optional[int] = Query(None, description="Optional account id"),
     date_from: Optional[date] = Query(None, description="Trade date from"),
     date_to: Optional[date] = Query(None, description="Trade date to"),
@@ -213,6 +251,8 @@ def list_trades(
 ) -> PortfolioTradeListResponse:
     service = PortfolioService()
     try:
+        if saas_enabled() and getattr(http_request.state, "saas_user", None) is None:
+            raise api_error(401, "unauthorized", "Login required")
         data = service.list_trade_events(
             account_id=account_id,
             date_from=date_from,
@@ -235,7 +275,13 @@ def list_trades(
     responses={404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
     summary="Delete trade event",
 )
-def delete_trade(trade_id: int) -> PortfolioDeleteResponse:
+def delete_trade(trade_id: int, http_request: Request) -> PortfolioDeleteResponse:
+    user = getattr(getattr(http_request, "state", None), "saas_user", None)
+    if saas_enabled() and user is None:
+        raise api_error(401, "unauthorized", "Login required")
+    if user is not None:
+        from src.saas import require_active_subscription
+        require_active_subscription(user.id)
     service = PortfolioService()
     try:
         ok = service.delete_trade_event(trade_id)
@@ -256,9 +302,15 @@ def delete_trade(trade_id: int) -> PortfolioDeleteResponse:
     responses={400: {"model": ErrorResponse}, 409: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
     summary="Record cash event",
 )
-def create_cash_ledger(request: PortfolioCashLedgerCreateRequest) -> PortfolioEventCreatedResponse:
+def create_cash_ledger(request: PortfolioCashLedgerCreateRequest, http_request: Request) -> PortfolioEventCreatedResponse:
     service = PortfolioService()
     try:
+        user = getattr(getattr(http_request, "state", None), "saas_user", None)
+        if saas_enabled() and user is None:
+            raise api_error(401, "unauthorized", "Login required")
+        if user is not None:
+            from src.saas import require_active_subscription
+            require_active_subscription(user.id)
         data = service.record_cash_ledger(
             account_id=request.account_id,
             event_date=request.event_date,
@@ -283,6 +335,7 @@ def create_cash_ledger(request: PortfolioCashLedgerCreateRequest) -> PortfolioEv
     summary="List cash ledger events",
 )
 def list_cash_ledger(
+    http_request: Request,
     account_id: Optional[int] = Query(None, description="Optional account id"),
     date_from: Optional[date] = Query(None, description="Cash event date from"),
     date_to: Optional[date] = Query(None, description="Cash event date to"),
@@ -292,6 +345,8 @@ def list_cash_ledger(
 ) -> PortfolioCashLedgerListResponse:
     service = PortfolioService()
     try:
+        if saas_enabled() and getattr(http_request.state, "saas_user", None) is None:
+            raise api_error(401, "unauthorized", "Login required")
         data = service.list_cash_ledger_events(
             account_id=account_id,
             date_from=date_from,
@@ -313,7 +368,13 @@ def list_cash_ledger(
     responses={404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
     summary="Delete cash ledger event",
 )
-def delete_cash_ledger(entry_id: int) -> PortfolioDeleteResponse:
+def delete_cash_ledger(entry_id: int, http_request: Request) -> PortfolioDeleteResponse:
+    user = getattr(getattr(http_request, "state", None), "saas_user", None)
+    if saas_enabled() and user is None:
+        raise api_error(401, "unauthorized", "Login required")
+    if user is not None:
+        from src.saas import require_active_subscription
+        require_active_subscription(user.id)
     service = PortfolioService()
     try:
         ok = service.delete_cash_ledger_event(entry_id)
@@ -334,9 +395,15 @@ def delete_cash_ledger(entry_id: int) -> PortfolioDeleteResponse:
     responses={400: {"model": ErrorResponse}, 409: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
     summary="Record corporate action event",
 )
-def create_corporate_action(request: PortfolioCorporateActionCreateRequest) -> PortfolioEventCreatedResponse:
+def create_corporate_action(request: PortfolioCorporateActionCreateRequest, http_request: Request) -> PortfolioEventCreatedResponse:
     service = PortfolioService()
     try:
+        user = getattr(getattr(http_request, "state", None), "saas_user", None)
+        if saas_enabled() and user is None:
+            raise api_error(401, "unauthorized", "Login required")
+        if user is not None:
+            from src.saas import require_active_subscription
+            require_active_subscription(user.id)
         data = service.record_corporate_action(
             account_id=request.account_id,
             symbol=request.symbol,
@@ -364,6 +431,7 @@ def create_corporate_action(request: PortfolioCorporateActionCreateRequest) -> P
     summary="List corporate action events",
 )
 def list_corporate_actions(
+    http_request: Request,
     account_id: Optional[int] = Query(None, description="Optional account id"),
     date_from: Optional[date] = Query(None, description="Corporate action effective date from"),
     date_to: Optional[date] = Query(None, description="Corporate action effective date to"),
@@ -374,6 +442,8 @@ def list_corporate_actions(
 ) -> PortfolioCorporateActionListResponse:
     service = PortfolioService()
     try:
+        if saas_enabled() and getattr(http_request.state, "saas_user", None) is None:
+            raise api_error(401, "unauthorized", "Login required")
         data = service.list_corporate_action_events(
             account_id=account_id,
             date_from=date_from,
@@ -396,7 +466,13 @@ def list_corporate_actions(
     responses={404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}, 500: {"model": ErrorResponse}},
     summary="Delete corporate action event",
 )
-def delete_corporate_action(action_id: int) -> PortfolioDeleteResponse:
+def delete_corporate_action(action_id: int, http_request: Request) -> PortfolioDeleteResponse:
+    user = getattr(getattr(http_request, "state", None), "saas_user", None)
+    if saas_enabled() and user is None:
+        raise api_error(401, "unauthorized", "Login required")
+    if user is not None:
+        from src.saas import require_active_subscription
+        require_active_subscription(user.id)
     service = PortfolioService()
     try:
         ok = service.delete_corporate_action_event(action_id)
@@ -418,6 +494,7 @@ def delete_corporate_action(action_id: int) -> PortfolioDeleteResponse:
     summary="Get portfolio snapshot",
 )
 def get_snapshot(
+    http_request: Request,
     account_id: Optional[int] = Query(None, description="Optional account id, default returns all accounts"),
     as_of: Optional[date] = Query(None, description="Snapshot date, default today"),
     cost_method: str = Query("fifo", description="Cost method: fifo or avg"),
@@ -426,6 +503,12 @@ def get_snapshot(
         description="Whether today's snapshot should try realtime quotes before historical close fallback",
     ),
 ) -> PortfolioSnapshotResponse:
+    if saas_enabled() and getattr(http_request.state, "saas_user", None) is None:
+        raise api_error(401, "unauthorized", "Login required")
+    user = getattr(http_request.state, "saas_user", None)
+    if user is not None:
+        from src.saas import require_active_subscription
+        require_active_subscription(user.id)
     service = PortfolioService()
     try:
         data = service.get_portfolio_snapshot(
@@ -448,8 +531,14 @@ def get_snapshot(
     responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}, 409: {"model": DuplicateTaskErrorResponse}, 500: {"model": ErrorResponse}},
     summary="Submit manual analysis for a held portfolio position",
 )
-def analyze_position(symbol: str, request: PortfolioPositionAnalysisRequest) -> TaskAccepted | JSONResponse:
+def analyze_position(symbol: str, request: PortfolioPositionAnalysisRequest, http_request: Request) -> TaskAccepted | JSONResponse:
     service = PortfolioService()
+    user = getattr(getattr(http_request, "state", None), "saas_user", None)
+    if saas_enabled() and user is None:
+        raise api_error(401, "unauthorized", "Login required")
+    if user is not None:
+        from src.saas import require_active_subscription
+        require_active_subscription(user.id)
     try:
         context = _resolve_position_analysis_context(service, symbol=symbol, account_id=request.account_id)
     except HTTPException:
@@ -471,6 +560,7 @@ def analyze_position(symbol: str, request: PortfolioPositionAnalysisRequest) -> 
         analysis_phase=request.analysis_phase,
         force_refresh=bool(request.force),
         notify=True,
+        user_id=user.id if user is not None else None,
     )
     if duplicates:
         dup = duplicates[0]
@@ -604,6 +694,7 @@ def list_csv_brokers() -> PortfolioImportBrokerListResponse:
     summary="Parse and commit broker CSV with dedup",
 )
 def commit_csv_import(
+    http_request: Request,
     account_id: int = Form(...),
     broker: str = Form(..., description="Broker id: huatai/citic/cmb"),
     dry_run: bool = Form(False),
@@ -611,6 +702,12 @@ def commit_csv_import(
 ) -> PortfolioImportCommitResponse:
     importer = PortfolioImportService()
     try:
+        user = getattr(getattr(http_request, "state", None), "saas_user", None)
+        if saas_enabled() and user is None:
+            raise api_error(401, "unauthorized", "Login required")
+        if user is not None:
+            from src.saas import require_active_subscription
+            require_active_subscription(user.id)
         content = file.file.read()
         parsed = importer.parse_trade_csv(broker=broker, content=content)
         result = importer.commit_trade_records(
@@ -633,11 +730,18 @@ def commit_csv_import(
     summary="Refresh FX cache online with stale fallback",
 )
 def refresh_fx_rates(
+    http_request: Request,
     account_id: Optional[int] = Query(None, description="Optional account id"),
     as_of: Optional[date] = Query(None, description="Rate date, default today"),
 ) -> PortfolioFxRefreshResponse:
     service = PortfolioService()
     try:
+        user = getattr(getattr(http_request, "state", None), "saas_user", None)
+        if saas_enabled() and user is None:
+            raise api_error(401, "unauthorized", "Login required")
+        if user is not None:
+            from src.saas import require_active_subscription
+            require_active_subscription(user.id)
         data = service.refresh_fx_rates(account_id=account_id, as_of=as_of)
         return PortfolioFxRefreshResponse(**data)
     except ValueError as exc:
@@ -653,6 +757,7 @@ def refresh_fx_rates(
     summary="Get portfolio risk report",
 )
 def get_risk_report(
+    http_request: Request,
     account_id: Optional[int] = Query(None, description="Optional account id"),
     as_of: Optional[date] = Query(None, description="Risk report date, default today"),
     cost_method: str = Query("fifo", description="Cost method: fifo or avg"),
@@ -661,6 +766,12 @@ def get_risk_report(
         description="Whether today's risk snapshot should try realtime quotes before historical close fallback",
     ),
 ) -> PortfolioRiskResponse:
+    user = getattr(getattr(http_request, "state", None), "saas_user", None)
+    if saas_enabled() and user is None:
+        raise api_error(401, "unauthorized", "Login required")
+    if user is not None:
+        from src.saas import require_active_subscription
+        require_active_subscription(user.id)
     service = PortfolioRiskService()
     try:
         data = service.get_risk_report(

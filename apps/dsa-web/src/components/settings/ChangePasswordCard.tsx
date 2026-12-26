@@ -9,7 +9,9 @@ import { SettingsAlert } from './SettingsAlert';
 import { SettingsSectionCard } from './SettingsSectionCard';
 
 export const ChangePasswordCard: React.FC = () => {
-  const { changePassword } = useAuth();
+  const auth = useAuth();
+  const { changePassword, logout = async () => {} } = auth;
+  const isSaasMode = auth.saasMode === true;
   const { t } = useUiLanguage();
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -52,7 +54,7 @@ export const ChangePasswordCard: React.FC = () => {
       setError(t('settings.changePasswordRequiredNew'));
       return;
     }
-    if (newPassword.length < 6) {
+    if (newPassword.length < (isSaasMode ? 10 : 6)) {
       setError(t('settings.changePasswordShort'));
       return;
     }
@@ -67,6 +69,10 @@ export const ChangePasswordCard: React.FC = () => {
       const result = await changePassword(currentPassword, newPassword, newPasswordConfirm);
       if (!mountedRef.current) return;
       if (result.success) {
+        if (isSaasMode) {
+          await logout();
+          return;
+        }
         setSuccess(true);
         setCurrentPassword('');
         setNewPassword('');

@@ -14,6 +14,7 @@ from datetime import date as date_type
 from typing import Any, Mapping, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Depends, Body
+from fastapi import Request
 from fastapi.responses import HTMLResponse, Response
 
 from api.deps import get_database_manager
@@ -125,6 +126,7 @@ def _history_share_image_payload(result: Mapping[str, Any]) -> Optional[Mapping[
 def _history_share_image_input(
     record_id: str,
     db_manager: DatabaseManager,
+    request: Request = None,
 ) -> tuple[Mapping[str, Any], str]:
     """Load the shared persisted input used by PNG and desktop HTML renderers."""
 
@@ -248,6 +250,7 @@ def _extract_guardrail_reason(raw_result: Any) -> Optional[str]:
     description="分页获取历史分析记录摘要，支持按股票代码和日期范围筛选"
 )
 def get_history_list(
+    request: Request = None,
     stock_code: Optional[str] = Query(None, description="股票代码筛选"),
     report_type: Optional[str] = Query(None, description="报告类型筛选，如 market_review"),
     start_date: Optional[str] = Query(None, description="开始日期 (YYYY-MM-DD)"),
@@ -274,6 +277,10 @@ def get_history_list(
         HistoryListResponse: 历史记录列表
     """
     try:
+        from src.saas import saas_enabled
+
+        if saas_enabled() and getattr(getattr(request, "state", None), "saas_user", None) is None:
+            raise api_error(401, "unauthorized", "Login required")
         service = HistoryService(db_manager)
         
         # 使用 def 而非 async def，FastAPI 自动在线程池中执行
@@ -320,6 +327,8 @@ def get_history_list(
             items=items
         )
         
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to query history list: {e}", exc_info=True)
         raise HTTPException(
@@ -345,9 +354,14 @@ def get_history_list(
 )
 def delete_history_by_code(
     stock_code: str,
+    request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> DeleteHistoryResponse:
     try:
+        from src.saas import saas_enabled
+
+        if saas_enabled() and getattr(getattr(request, "state", None), "saas_user", None) is None:
+            raise api_error(401, "unauthorized", "Login required")
         candidates = HistoryService._history_code_filter_candidates(stock_code)
         if not candidates:
             raise HTTPException(
@@ -397,11 +411,15 @@ def delete_history_by_code(
 )
 def delete_history_records(
     request: DeleteHistoryRequest = Body(...),
+    http_request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager)
 ) -> DeleteHistoryResponse:
     """
     按主键 ID 批量删除历史分析记录。
     """
+    from src.saas import saas_enabled
+    if saas_enabled() and getattr(getattr(http_request, "state", None), "saas_user", None) is None:
+        raise api_error(401, "unauthorized", "Login required")
     record_ids = sorted({record_id for record_id in request.record_ids if record_id is not None})
     if not record_ids:
         raise HTTPException(
@@ -440,11 +458,15 @@ def delete_history_records(
     description="返回历史记录中每只股票的最新一条分析摘要，不包含大盘复盘（code=MARKET）。",
 )
 def get_stock_bar(
+    request: Request = None,
     start_date: Optional[str] = Query(None, description="开始日期 (YYYY-MM-DD)"),
     end_date: Optional[str] = Query(None, description="结束日期 (YYYY-MM-DD)"),
     limit: int = Query(200, ge=1, le=500, description="最大返回数量"),
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> StockBarResponse:
+    from src.saas import saas_enabled
+    if saas_enabled() and getattr(getattr(request, "state", None), "saas_user", None) is None:
+        raise api_error(401, "unauthorized", "Login required")
     try:
         from datetime import date as date_type
         from src.utils.data_processing import parse_json_field
@@ -552,6 +574,7 @@ def get_stock_bar(
     ),
 )
 def get_daily_history(
+    request: Request = None,
     date: Optional[date_type] = Query(
         None,
         description="北京时间分析生成日期 (YYYY-MM-DD)；缺省返回全部历史记录（issue #2789）",
@@ -562,6 +585,9 @@ def get_daily_history(
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> DailyHistoryListResponse:
     """按日期获取各股当日最新分析；date 缺省时返回全部历史（issue #1661/#2789）。"""
+    from src.saas import saas_enabled
+    if saas_enabled() and getattr(getattr(request, "state", None), "saas_user", None) is None:
+        raise api_error(401, "unauthorized", "Login required")
     try:
         service = HistoryService(db_manager)
         result = service.get_daily_history(
@@ -603,6 +629,7 @@ def get_daily_history(
 )
 def get_history_detail(
     record_id: str,
+    request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager)
 ) -> AnalysisReport:
     """
@@ -621,6 +648,9 @@ def get_history_detail(
     Raises:
         HTTPException: 404 - 报告不存在
     """
+    from src.saas import saas_enabled
+    if saas_enabled() and getattr(getattr(request, "state", None), "saas_user", None) is None:
+        raise api_error(401, "unauthorized", "Login required")
     try:
         service = HistoryService(db_manager)
         
@@ -791,11 +821,15 @@ def get_history_detail(
 )
 def get_history_diagnostics(
     record_id: str,
+    request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> RunDiagnosticSummaryResponse:
     """
     获取历史报告运行诊断摘要。
     """
+    from src.saas import saas_enabled
+    if saas_enabled() and getattr(getattr(request, "state", None), "saas_user", None) is None:
+        raise api_error(401, "unauthorized", "Login required")
     try:
         service = HistoryService(db_manager)
         summary = service.resolve_and_get_diagnostics(record_id)
@@ -834,11 +868,15 @@ def get_history_diagnostics(
 )
 def get_history_run_flow(
     record_id: str,
+    request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> RunFlowSnapshot:
     """
     获取历史报告运行流。
     """
+    from src.saas import saas_enabled
+    if saas_enabled() and getattr(getattr(request, "state", None), "saas_user", None) is None:
+        raise api_error(401, "unauthorized", "Login required")
     try:
         service = HistoryService(db_manager)
         snapshot = service.resolve_and_get_run_flow(record_id)
@@ -877,6 +915,7 @@ def get_history_run_flow(
 def get_history_news(
     record_id: str,
     limit: int = Query(20, ge=1, le=100, description="返回数量限制"),
+    request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager)
 ) -> NewsIntelResponse:
     """
@@ -893,6 +932,9 @@ def get_history_news(
     Returns:
         NewsIntelResponse: 新闻情报列表
     """
+    from src.saas import saas_enabled
+    if saas_enabled() and getattr(getattr(request, "state", None), "saas_user", None) is None:
+        raise api_error(401, "unauthorized", "Login required")
     try:
         service = HistoryService(db_manager)
         items = service.resolve_and_get_news(record_id=record_id, limit=limit)
@@ -936,9 +978,13 @@ def get_history_news(
 )
 def get_history_share_image_html(
     record_id: str,
+    request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> HTMLResponse:
-    result, markdown_content = _history_share_image_input(record_id, db_manager)
+    from src.saas import saas_enabled
+    if saas_enabled() and getattr(getattr(request, "state", None), "saas_user", None) is None:
+        raise api_error(401, "unauthorized", "Login required")
+    result, markdown_content = _history_share_image_input(record_id, db_manager, request)
     config = get_config()
     max_chars = getattr(config, "markdown_to_image_max_chars", 15000)
     if len(markdown_content) > max_chars:
@@ -990,9 +1036,13 @@ def get_history_share_image_html(
 )
 def get_history_share_image(
     record_id: str,
+    request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> Response:
-    result, markdown_content = _history_share_image_input(record_id, db_manager)
+    from src.saas import saas_enabled
+    if saas_enabled() and getattr(getattr(request, "state", None), "saas_user", None) is None:
+        raise api_error(401, "unauthorized", "Login required")
+    result, markdown_content = _history_share_image_input(record_id, db_manager, request)
 
     config = get_config()
     image_bytes = markdown_to_image(
@@ -1035,6 +1085,7 @@ def get_history_share_image(
 )
 def get_history_markdown(
     record_id: str,
+    request: Request = None,
     db_manager: DatabaseManager = Depends(get_database_manager)
 ) -> MarkdownReportResponse:
     """
@@ -1053,6 +1104,9 @@ def get_history_markdown(
         HTTPException: 404 - 报告不存在
         HTTPException: 500 - 报告生成失败（服务器内部错误）
     """
+    from src.saas import saas_enabled
+    if saas_enabled() and getattr(getattr(request, "state", None), "saas_user", None) is None:
+        raise api_error(401, "unauthorized", "Login required")
     service = HistoryService(db_manager)
 
     try:

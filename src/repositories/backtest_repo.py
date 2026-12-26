@@ -55,6 +55,13 @@ class BacktestRepository:
 
         with self.db.get_session() as session:
             conditions = [AnalysisHistory.created_at <= cutoff_dt]
+            from src.saas import current_user_id, saas_enabled
+
+            owner_id = current_user_id() if saas_enabled() else None
+            if saas_enabled():
+                if owner_id is None:
+                    return []
+                conditions.append(AnalysisHistory.user_id == owner_id)
             if code:
                 conditions.extend(self._build_code_conditions(AnalysisHistory.code, code))
             conditions.append(
@@ -67,12 +74,15 @@ class BacktestRepository:
             query = select(AnalysisHistory).where(and_(*conditions))
 
             if not force:
-                existing_ids = select(BacktestResult.analysis_history_id).where(
-                    and_(
-                        BacktestResult.eval_window_days == eval_window_days,
-                        BacktestResult.engine_version == engine_version,
-                    )
-                )
+                if saas_enabled() and owner_id is None:
+                    return []
+                existing_conditions = [
+                    BacktestResult.eval_window_days == eval_window_days,
+                    BacktestResult.engine_version == engine_version,
+                ]
+                if saas_enabled():
+                    existing_conditions.append(BacktestResult.user_id == owner_id)
+                existing_ids = select(BacktestResult.analysis_history_id).where(and_(*existing_conditions))
                 query = query.where(AnalysisHistory.id.not_in(existing_ids))
 
             query = query.order_by(desc(AnalysisHistory.created_at)).offset(offset).limit(limit)
@@ -101,6 +111,8 @@ class BacktestRepository:
         cutoff_dt = datetime.now() - timedelta(days=min_age_days)
 
         with self.db.get_session() as session:
+            from src.saas import current_user_id, saas_enabled
+
             conditions = [
                 AnalysisHistory.created_at <= cutoff_dt,
                 BacktestResult.eval_window_days == eval_window_days,
@@ -110,6 +122,14 @@ class BacktestRepository:
                     AnalysisHistory.report_type != MARKET_REVIEW_REPORT_TYPE,
                 ),
             ]
+            if saas_enabled():
+                owner_id = current_user_id()
+                if owner_id is None:
+                    return 0
+                conditions.extend([
+                    AnalysisHistory.user_id == owner_id,
+                    BacktestResult.user_id == owner_id,
+                ])
             if code:
                 conditions.extend(self._build_code_conditions(AnalysisHistory.code, code))
 
@@ -141,6 +161,7 @@ class BacktestRepository:
             return updated
 
     def save_result(self, result: BacktestResult) -> None:
+        self._assign_current_owner([result])
         with self.db.get_session() as session:
             session.add(result)
             session.commit()
@@ -149,6 +170,7 @@ class BacktestRepository:
         if not results:
             return 0
 
+        self._assign_current_owner(results)
         with self.db.get_session() as session:
             try:
                 if replace_existing:
@@ -156,16 +178,16 @@ class BacktestRepository:
                     key_pairs = sorted({(r.eval_window_days, r.engine_version) for r in results})
 
                     if analysis_ids and key_pairs:
+                        delete_owner_id = self._current_owner()
                         for window_days, engine_version in key_pairs:
-                            session.execute(
-                                delete(BacktestResult).where(
-                                    and_(
-                                        BacktestResult.analysis_history_id.in_(analysis_ids),
-                                        BacktestResult.eval_window_days == window_days,
-                                        BacktestResult.engine_version == engine_version,
-                                    )
-                                )
-                            )
+                            delete_conditions = [
+                                BacktestResult.analysis_history_id.in_(analysis_ids),
+                                BacktestResult.eval_window_days == window_days,
+                                BacktestResult.engine_version == engine_version,
+                            ]
+                            if self._saas_enabled():
+                                delete_conditions.append(BacktestResult.user_id == delete_owner_id)
+                            session.execute(delete(BacktestResult).where(and_(*delete_conditions)))
 
                 session.add_all(results)
                 session.commit()
@@ -337,6 +359,7 @@ class BacktestRepository:
         analysis_date_to: Optional[date] = None,
         days: Optional[int] = None,
         limit: Optional[int] = None,
+        user_id: Optional[str] = None,
     ) -> List[BacktestResult]:
         with self.db.get_session() as session:
             conditions = self._build_result_conditions(
@@ -347,6 +370,8 @@ class BacktestRepository:
                 analysis_date_to=analysis_date_to,
                 days=days,
             )
+            if user_id is not None:
+                conditions.append(BacktestResult.user_id == user_id)
             where_clause = and_(*conditions) if conditions else True
             query = (
                 select(BacktestResult)
@@ -360,19 +385,20 @@ class BacktestRepository:
 
     def upsert_summary(self, summary: BacktestSummary) -> None:
         """Insert or replace summary row by unique key."""
+        from src.saas import current_user_id, saas_enabled
+
+        owner_id = current_user_id() if saas_enabled() else None
+        summary.user_id = owner_id
         with self.db.get_session() as session:
-            existing = session.execute(
-                select(BacktestSummary)
-                .where(
-                    and_(
-                        BacktestSummary.scope == summary.scope,
-                        BacktestSummary.code == summary.code,
-                        BacktestSummary.eval_window_days == summary.eval_window_days,
-                        BacktestSummary.engine_version == summary.engine_version,
-                    )
-                )
-                .limit(1)
-            ).scalar_one_or_none()
+            conditions = [
+                BacktestSummary.scope == summary.scope,
+                BacktestSummary.code == summary.code,
+                BacktestSummary.eval_window_days == summary.eval_window_days,
+                BacktestSummary.engine_version == summary.engine_version,
+            ]
+            if saas_enabled():
+                conditions.append(BacktestSummary.user_id == owner_id)
+            existing = session.execute(select(BacktestSummary).where(*conditions).limit(1)).scalar_one_or_none()
 
             if existing:
                 for attr in (
@@ -418,6 +444,11 @@ class BacktestRepository:
                 BacktestSummary.scope == scope,
                 BacktestSummary.engine_version == engine_version,
             ]
+            from src.saas import current_user_id, saas_enabled
+
+            owner_id = current_user_id() if saas_enabled() else None
+            if owner_id is not None:
+                conditions.append(BacktestSummary.user_id == owner_id)
             if code or code_candidates is not None:
                 conditions.extend(self._build_code_conditions(BacktestSummary.code, code, code_candidates))
             numeric = tuple(value for value in code_candidates or () if value.isdigit())
@@ -526,7 +557,32 @@ class BacktestRepository:
         if days:
             cutoff = datetime.now() - timedelta(days=int(days))
             conditions.append(BacktestResult.evaluated_at >= cutoff)
+        from src.saas import current_user_id, saas_enabled
+
+        if saas_enabled():
+            conditions.append(BacktestResult.user_id == current_user_id())
         return conditions
+
+    @staticmethod
+    def _saas_enabled() -> bool:
+        from src.saas import saas_enabled
+
+        return saas_enabled()
+
+    @staticmethod
+    def _current_owner() -> Optional[str]:
+        from src.saas import current_user_id, saas_enabled
+
+        return current_user_id() if saas_enabled() else None
+
+    @staticmethod
+    def _assign_current_owner(results: List[BacktestResult]) -> None:
+        from src.saas import current_user_id, saas_enabled
+
+        if saas_enabled():
+            owner_id = current_user_id()
+            for result in results:
+                result.user_id = owner_id
 
     @staticmethod
     def _strict_result_code_condition(code_candidates: Tuple[str, ...]):

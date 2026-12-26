@@ -4,7 +4,7 @@ from datetime import date, timedelta
 import logging
 from threading import Lock
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.orm import Session
 
 from api.deps import get_database_manager, get_db
@@ -47,8 +47,17 @@ def _check_end_date(end_date: date | None) -> date:
     responses={409: {"model": ErrorResponse}, 503: _CALENDAR_ERROR},
 )
 def trigger_snapshot(
-    trade_date: date | None = None, database: DatabaseManager = Depends(get_database_manager),
+    http_request: Request,
+    trade_date: date | None = None,
+    database: DatabaseManager = Depends(get_database_manager),
 ) -> MarketSentimentAccepted:
+    from src.saas import saas_enabled
+
+    if saas_enabled() and getattr(http_request.state, "saas_user", None) is None:
+        raise api_error(401, "unauthorized", "Login required")
+    if saas_enabled():
+        from src.saas import require_active_subscription
+        require_active_subscription(http_request.state.saas_user.id)
     target = _check_end_date(None)
     if trade_date is not None and trade_date != target:
         raise api_error(422, "invalid_trade_date", "Only the latest completed A-share session can be generated")
@@ -72,12 +81,23 @@ def trigger_snapshot(
         finally:
             _GENERATION_LOCK.release()
 
+    reservation_id = None
+    user_id = (getattr(http_request.state, "saas_user", None).id
+               if getattr(http_request.state, "saas_user", None) is not None else None)
+    if user_id:
+        from src.saas import reserve_usage
+        reservation_id = reserve_usage(user_id, f"market-sentiment:{target.isoformat()}")
     try:
         task = get_task_queue().submit_background_task(
             run, stock_code="market_sentiment", stock_name="A-share sentiment",
             report_type=_TASK_TYPE, region=sentiment.MARKET, message=_ACCEPTED_MESSAGE,
+            user_id=user_id,
+            usage_reservation_id=reservation_id,
         )
     except Exception:
+        if reservation_id:
+            from src.saas import release_usage
+            release_usage(reservation_id)
         _GENERATION_LOCK.release()
         raise
     return MarketSentimentAccepted(
@@ -87,8 +107,11 @@ def trigger_snapshot(
 
 
 @router.get("/tasks/{task_id}", response_model=MarketSentimentTaskStatus, responses={404: {"model": ErrorResponse}})
-def get_snapshot_task(task_id: str) -> dict:
-    task = get_task_queue().get_task(task_id)
+def get_snapshot_task(task_id: str, http_request: Request) -> dict:
+    user = getattr(http_request.state, "saas_user", None)
+    if __import__("src.saas", fromlist=["saas_enabled"]).saas_enabled() and user is None:
+        raise api_error(401, "unauthorized", "Login required")
+    task = get_task_queue().get_task_for_user(task_id, user.id if user is not None else None)
     if task is None or task.report_type != _TASK_TYPE:
         raise api_error(404, "market_sentiment_task_not_found", "Sentiment task not found")
     return {
@@ -102,7 +125,12 @@ def get_snapshot_task(task_id: str) -> dict:
 @router.get("/snapshots", response_model=MarketSentimentSnapshotList, responses={503: _CALENDAR_ERROR})
 def get_snapshots(
     end_date: date | None = None, limit: int = Query(30, ge=1, le=120), session: Session = Depends(get_db),
+    http_request: Request = None,
 ) -> dict:
+    from src.saas import saas_enabled
+
+    if saas_enabled() and getattr(getattr(http_request, "state", None), "saas_user", None) is None:
+        raise api_error(401, "unauthorized", "Login required")
     end = _check_end_date(end_date)
     return {"items": [sentiment.snapshot_data(row) for row in sentiment.list_snapshots(session, end, limit=limit)]}
 
@@ -111,7 +139,11 @@ def get_snapshots(
     "/snapshots/{trade_date}", response_model=MarketSentimentSnapshotResponse,
     responses={404: {"model": ErrorResponse}, 503: _CALENDAR_ERROR},
 )
-def get_snapshot(trade_date: date, session: Session = Depends(get_db)) -> dict:
+def get_snapshot(trade_date: date, session: Session = Depends(get_db), http_request: Request = None) -> dict:
+    from src.saas import saas_enabled
+
+    if saas_enabled() and getattr(getattr(http_request, "state", None), "saas_user", None) is None:
+        raise api_error(401, "unauthorized", "Login required")
     _check_end_date(trade_date)
     record = sentiment.get_snapshot(session, trade_date)
     if record is None:
@@ -122,7 +154,11 @@ def get_snapshot(trade_date: date, session: Session = Depends(get_db)) -> dict:
 @router.get("/trend", response_model=MarketSentimentTrend, responses={503: _CALENDAR_ERROR})
 def get_trend(
     end_date: date, limit: int = 30, session: Session = Depends(get_db),
+    http_request: Request = None,
 ) -> dict:
+    from src.saas import saas_enabled
+    if saas_enabled() and getattr(getattr(http_request, "state", None), "saas_user", None) is None:
+        raise api_error(401, "unauthorized", "Login required")
     target = _check_end_date(end_date)
     if limit not in (10, 30, 60):
         raise api_error(422, "invalid_trend_window", "Use a 10, 30 or 60 trading-session window")

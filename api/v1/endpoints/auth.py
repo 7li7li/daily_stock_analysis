@@ -6,7 +6,7 @@ from __future__ import annotations
 import logging
 import os
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
@@ -33,6 +33,36 @@ from src.auth import (
 )
 from src.config import Config, setup_env
 from src.core.config_manager import ConfigManager
+from src.saas import (
+    SAAS_COOKIE_NAME,
+    admin_create_plan,
+    admin_list_plans,
+    admin_list_users,
+    admin_set_user_active,
+    assign_subscription,
+    admin_filter_bypass,
+    admin_filter_bypass_context,
+    consume_token,
+    create_one_time_token,
+    create_session as create_saas_session,
+    delete_session as delete_saas_session,
+    get_concurrent_task_limit,
+    get_session_user,
+    get_subscription_status,
+    register_user,
+    reset_current_user,
+    require_active_subscription,
+    reserve_usage,
+    reset_admin_filter_bypass,
+    saas_enabled,
+    send_account_email,
+    set_current_user,
+    usage_summary,
+    get_notification_config_for_user,
+    update_notification_config,
+    verify_password as verify_saas_password,
+    _password_hash as hash_saas_password,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +76,7 @@ class LoginRequest(BaseModel):
 
     password: str = Field(default="", description="Admin password")
     password_confirm: str | None = Field(default=None, alias="passwordConfirm", description="Confirm (first-time)")
+    email: str | None = None
 
 
 class ChangePasswordRequest(BaseModel):
@@ -67,6 +98,39 @@ class AuthSettingsRequest(BaseModel):
     password: str = Field(default="")
     password_confirm: str | None = Field(default=None, alias="passwordConfirm")
     current_password: str = Field(default="", alias="currentPassword")
+
+
+class SaaSRegisterRequest(BaseModel):
+    email: str
+    password: str
+
+
+class SaaSEmailTokenRequest(BaseModel):
+    token: str
+
+
+class SaaSForgotPasswordRequest(BaseModel):
+    email: str
+
+
+class SaaSResetPasswordRequest(BaseModel):
+    token: str
+    password: str
+
+
+class SaaSAdminAssignRequest(BaseModel):
+    plan_id: str = Field(alias="planId")
+    days: int = Field(default=31, ge=1, le=3660)
+
+
+class SaaSPlanCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    monthly_token_limit: int = Field(alias="monthlyTokenLimit", ge=1)
+    max_concurrent_tasks: int = Field(alias="maxConcurrentTasks", ge=1, le=100)
+
+
+class NotificationConfigRequest(BaseModel):
+    values: dict[str, object] = Field(default_factory=dict)
 
 
 def _cookie_params(request: Request) -> dict:
@@ -183,6 +247,271 @@ def _get_auth_status_dict(request: Request | None = None) -> dict:
     }
 
 
+def _saas_cookie(response: Response, raw_session: str, request: Request) -> None:
+    response.set_cookie(
+        key=SAAS_COOKIE_NAME,
+        value=raw_session,
+        httponly=True,
+        samesite="lax",
+        secure=request.url.scheme == "https"
+        or (os.getenv("TRUST_X_FORWARDED_FOR", "false").lower() == "true"
+            and request.headers.get("X-Forwarded-Proto", "").lower() == "https"),
+        path="/",
+        max_age=14 * 24 * 60 * 60,
+    )
+
+
+async def _require_saas_admin(request: Request) -> dict:
+    user = getattr(request.state, "saas_user", None)
+    if user is None or user.role != "admin":
+        return JSONResponse(status_code=403, content={"error": "forbidden", "message": "Administrator role required"})
+    return user
+
+
+def _require_saas_mode() -> None:
+    if not saas_enabled():
+        raise HTTPException(status_code=404, detail={"error": "not_found", "message": "SaaS mode is disabled"})
+
+
+@router.post("/register")
+async def saas_register(body: SaaSRegisterRequest):
+    if not saas_enabled():
+        return JSONResponse(status_code=404, content={"error": "not_found", "message": "SaaS mode is disabled"})
+    user = None
+    try:
+        _validate_public_base_url()
+        user, raw_token = register_user(body.email, body.password)
+        base_url = os.getenv("PUBLIC_BASE_URL", "http://localhost:8000").rstrip("/")
+        send_account_email(
+            user.email,
+            subject="Verify your DSA account",
+            message=f"Open this link to verify your account. {base_url}/verify-email?token={raw_token}",
+        )
+        return JSONResponse(status_code=201, content={"ok": True, "email": user.email})
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"error": "invalid_registration", "message": str(exc)})
+    except Exception as exc:
+        from src.storage import DatabaseManager, SaaSUser
+        from src.storage import SaaSToken, UserSubscription
+        from sqlalchemy import delete, select
+        try:
+            with admin_filter_bypass_context(), DatabaseManager.get_instance().get_session() as session:
+                if user is not None:
+                    pending_user = session.execute(select(SaaSUser).where(
+                        SaaSUser.id == user.id, SaaSUser.email_verified_at.is_(None),
+                    )).scalar_one_or_none()
+                else:
+                    pending_user = None
+                if pending_user is not None:
+                    session.execute(delete(UserSubscription).where(UserSubscription.user_id == pending_user.id))
+                    session.execute(delete(SaaSToken).where(SaaSToken.user_id == pending_user.id))
+                    session.delete(pending_user)
+                    session.commit()
+        except Exception as cleanup_exc:
+            logger.error("Failed to roll back unverified SaaS registration: %s", cleanup_exc)
+        logger.error("SaaS registration email delivery failed: %s", exc)
+        return JSONResponse(status_code=503, content={"error": "email_unavailable", "message": "Could not send verification email"})
+
+
+@router.post("/verify-email")
+async def saas_verify_email(body: SaaSEmailTokenRequest):
+    if not saas_enabled():
+        return JSONResponse(status_code=404, content={"error": "not_found", "message": "SaaS mode is disabled"})
+    try:
+        consume_token(body.token, "verify_email")
+        return {"ok": True}
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"error": "invalid_token", "message": str(exc)})
+
+
+@router.post("/password/forgot")
+async def saas_forgot_password(body: SaaSForgotPasswordRequest):
+    if not saas_enabled():
+        return JSONResponse(status_code=404, content={"error": "not_found", "message": "SaaS mode is disabled"})
+    from src.storage import SaaSUser
+    from src.storage import DatabaseManager
+    from sqlalchemy import select
+    db = DatabaseManager.get_instance()
+    admin_token = admin_filter_bypass()
+    try:
+        with db.get_session() as session:
+            user = session.execute(
+                select(SaaSUser).where(SaaSUser.email == body.email.strip().lower())
+            ).scalar_one_or_none()
+            email = user.email if user and user.is_active else None
+            user_id = user.id if email else None
+    finally:
+        reset_admin_filter_bypass(admin_token)
+    if user_id:
+        raw_token = create_one_time_token(user_id, "reset_password")
+        try:
+            _validate_public_base_url()
+            base_url = os.getenv("PUBLIC_BASE_URL", "http://localhost:8000").rstrip("/")
+            send_account_email(
+                email, subject="Reset your DSA password",
+                message=f"Open this link to reset your password. {base_url}/reset-password?token={raw_token}",
+            )
+        except Exception as exc:
+            logger.error("SaaS password-reset email delivery failed: %s", exc)
+            return JSONResponse(status_code=503, content={"error": "email_unavailable", "message": "Could not send password reset email"})
+    return {"ok": True}
+
+
+def _validate_public_base_url() -> None:
+    from urllib.parse import urlsplit
+
+    base_url = os.getenv("PUBLIC_BASE_URL", "http://localhost:8000").strip()
+    parsed = urlsplit(base_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("PUBLIC_BASE_URL must be an absolute HTTP or HTTPS URL")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("PUBLIC_BASE_URL must not contain credentials, query parameters or fragments")
+
+
+@router.post("/password/reset")
+async def saas_reset_password(body: SaaSResetPasswordRequest):
+    if not saas_enabled():
+        return JSONResponse(status_code=404, content={"error": "not_found", "message": "SaaS mode is disabled"})
+    try:
+        consume_token(body.token, "reset_password", new_password=body.password)
+        return {"ok": True}
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"error": "invalid_token", "message": str(exc)})
+
+
+@router.get("/account")
+async def saas_account(request: Request):
+    if not saas_enabled():
+        return JSONResponse(status_code=404, content={"error": "not_found", "message": "SaaS mode is disabled"})
+    user = getattr(request.state, "saas_user", None)
+    if user is None:
+        return JSONResponse(status_code=401, content={"error": "unauthorized", "message": "Login required"})
+    return {"id": user.id, "email": user.email, "role": user.role, "emailVerified": user.email_verified_at is not None}
+
+
+@router.get("/notification-config")
+async def saas_notification_config(request: Request):
+    _require_saas_mode()
+    user = getattr(request.state, "saas_user", None)
+    if user is None:
+        return JSONResponse(status_code=401, content={"error": "unauthorized", "message": "Login required"})
+    return {"values": get_notification_config_for_user(user.id)}
+
+
+@router.patch("/notification-config")
+async def update_saas_notification_config(body: NotificationConfigRequest, request: Request):
+    _require_saas_mode()
+    user = getattr(request.state, "saas_user", None)
+    if user is None:
+        return JSONResponse(status_code=401, content={"error": "unauthorized", "message": "Login required"})
+    try:
+        return {"values": update_notification_config(user.id, body.values)}
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"error": "invalid_notification_config", "message": str(exc)})
+
+
+@router.get("/account/subscription")
+async def saas_account_subscription(request: Request):
+    _require_saas_mode()
+    user = getattr(request.state, "saas_user", None)
+    if user is None:
+        return JSONResponse(status_code=401, content={"error": "unauthorized", "message": "Login required"})
+    return get_subscription_status(user.id)
+
+
+@router.get("/account/usage")
+async def saas_account_usage(request: Request):
+    _require_saas_mode()
+    user = getattr(request.state, "saas_user", None)
+    if user is None:
+        return JSONResponse(status_code=401, content={"error": "unauthorized", "message": "Login required"})
+    return usage_summary(user.id)
+
+
+@router.get("/admin/users")
+async def saas_admin_users(request: Request, limit: int = 100, search: str | None = None):
+    _require_saas_mode()
+    user = await _require_saas_admin(request)
+    if isinstance(user, JSONResponse):
+        return user
+    token = admin_filter_bypass()
+    try:
+        return {"users": admin_list_users(limit=limit, search=search)}
+    finally:
+        reset_admin_filter_bypass(token)
+
+
+@router.patch("/admin/users/{user_id}")
+async def saas_admin_user_active(user_id: str, request: Request, active: bool):
+    _require_saas_mode()
+    user = await _require_saas_admin(request)
+    if isinstance(user, JSONResponse):
+        return user
+    try:
+        token = admin_filter_bypass()
+        try:
+            return admin_set_user_active(user_id, active)
+        finally:
+            reset_admin_filter_bypass(token)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"error": "invalid_user_update", "message": str(exc)})
+
+
+@router.get("/admin/plans")
+async def saas_admin_plans(request: Request):
+    _require_saas_mode()
+    user = await _require_saas_admin(request)
+    if isinstance(user, JSONResponse):
+        return user
+    token = admin_filter_bypass()
+    try:
+        return {"plans": admin_list_plans()}
+    finally:
+        reset_admin_filter_bypass(token)
+
+
+@router.post("/admin/plans", status_code=201)
+async def saas_admin_create_plan(body: SaaSPlanCreateRequest, request: Request):
+    _require_saas_mode()
+    user = await _require_saas_admin(request)
+    if isinstance(user, JSONResponse):
+        return user
+    try:
+        token = admin_filter_bypass()
+        try:
+            return admin_create_plan(body.name, body.monthly_token_limit, body.max_concurrent_tasks)
+        finally:
+            reset_admin_filter_bypass(token)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"error": "invalid_plan", "message": str(exc)})
+
+
+@router.get("/admin/users/{user_id}/usage")
+async def saas_admin_user_usage(user_id: str, request: Request):
+    _require_saas_mode()
+    user = await _require_saas_admin(request)
+    if isinstance(user, JSONResponse):
+        return user
+    with admin_filter_bypass_context():
+        return usage_summary(user_id)
+
+
+@router.post("/admin/users/{user_id}/subscription")
+async def saas_admin_assign_subscription(user_id: str, body: SaaSAdminAssignRequest, request: Request):
+    _require_saas_mode()
+    user = await _require_saas_admin(request)
+    if isinstance(user, JSONResponse):
+        return user
+    try:
+        token = admin_filter_bypass()
+        try:
+            return assign_subscription(user_id, body.plan_id, body.days)
+        finally:
+            reset_admin_filter_bypass(token)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"error": "invalid_subscription", "message": str(exc)})
+
+
 @router.get(
     "/status",
     summary="Get auth status",
@@ -190,6 +519,33 @@ def _get_auth_status_dict(request: Request | None = None) -> dict:
 )
 async def auth_status(request: Request):
     """Return authEnabled, loggedIn, passwordSet, passwordChangeable, setupState without requiring auth."""
+    if saas_enabled():
+        user = get_session_user(request.cookies.get(SAAS_COOKIE_NAME))
+        if user is None:
+            return {
+                "authEnabled": True,
+                "loggedIn": False,
+                "passwordSet": True,
+                "passwordChangeable": False,
+                "setupState": "enabled",
+                "saasMode": True,
+                "user": None,
+                "subscription": None,
+            }
+        request.state.saas_user = user
+        token = set_current_user(user.id, is_admin=user.role == "admin")
+        try:
+            subscription = get_subscription_status(user.id)
+            if subscription is not None:
+                subscription["maxConcurrentTasks"] = get_concurrent_task_limit(user.id)
+            return {
+                "authEnabled": True, "loggedIn": True, "passwordSet": True,
+                "passwordChangeable": True, "setupState": "enabled", "saasMode": True,
+                "user": {"id": user.id, "email": user.email, "role": user.role},
+                "subscription": subscription,
+            }
+        finally:
+            reset_current_user(token)
     return _get_auth_status_dict(request)
 
 
@@ -208,6 +564,10 @@ async def auth_status(request: Request):
 )
 async def auth_update_settings(request: Request, body: AuthSettingsRequest):
     """Manage auth enablement from the settings page."""
+    if saas_enabled():
+        return JSONResponse(status_code=404, content={
+            "error": "not_available", "message": "Self-hosted authentication settings are unavailable in SaaS mode",
+        })
     target_enabled = body.auth_enabled
     current_enabled = is_auth_enabled()
     stored_password_exists = has_stored_password()
@@ -367,6 +727,26 @@ async def auth_update_settings(request: Request, body: AuthSettingsRequest):
 )
 async def auth_login(request: Request, body: LoginRequest):
     """Verify password or set initial password, set cookie on success. Returns 401 or 429 on failure."""
+    if saas_enabled():
+        ip = get_client_ip(request)
+        if not check_rate_limit(ip):
+            return JSONResponse(status_code=429, content={
+                "error": "rate_limited", "message": "Too many failed attempts. Please try again later.",
+            })
+        try:
+            user, raw_session = create_saas_session(body.email or "", body.password)
+        except PermissionError as exc:
+            record_login_failure(ip)
+            return JSONResponse(status_code=403, content={"error": "email_unverified", "message": str(exc)})
+        except ValueError as exc:
+            record_login_failure(ip)
+            return JSONResponse(status_code=401, content={"error": "invalid_credentials", "message": str(exc)})
+        clear_rate_limit(ip)
+        response = JSONResponse(content={
+            "ok": True, "user": {"id": user.id, "email": user.email, "role": user.role},
+        })
+        _saas_cookie(response, raw_session, request)
+        return response
     if not is_auth_enabled():
         return JSONResponse(
             status_code=400,
@@ -434,8 +814,35 @@ async def auth_login(request: Request, body: LoginRequest):
     summary="Change password",
     description="Change password. Requires valid session.",
 )
-async def auth_change_password(body: ChangePasswordRequest):
+async def auth_change_password(body: ChangePasswordRequest, request: Request = None):
     """Change password. Requires login."""
+    if saas_enabled():
+        user = getattr(getattr(request, "state", None), "saas_user", None)
+        if user is None:
+            return JSONResponse(status_code=401, content={"error": "unauthorized", "message": "Login required"})
+        try:
+            current = (body.current_password or "").strip()
+            new_password = (body.new_password or "").strip()
+            if new_password != (body.new_password_confirm or "").strip():
+                return JSONResponse(status_code=400, content={"error": "password_mismatch", "message": "Passwords do not match"})
+            from src.storage import DatabaseManager, SaaSUser
+            from sqlalchemy import select
+            with DatabaseManager.get_instance().get_session() as session:
+                account = session.execute(select(SaaSUser).where(SaaSUser.id == user.id)).scalar_one_or_none()
+                if account is None or not verify_saas_password(current, account.password_hash):
+                    return JSONResponse(status_code=401, content={"error": "invalid_password", "message": "Current password is incorrect"})
+                if len(new_password) < 10:
+                    return JSONResponse(status_code=400, content={"error": "invalid_password", "message": "Password must be at least 10 characters"})
+                account.password_hash = hash_saas_password(new_password)
+                from src.storage import SaaSSession
+                session.query(SaaSSession).filter_by(user_id=user.id).delete(synchronize_session=False)
+                session.commit()
+            response = Response(status_code=204)
+            response.delete_cookie(key=SAAS_COOKIE_NAME, path="/")
+            return response
+        except Exception as exc:
+            logger.error("Failed to change SaaS account password: %s", exc)
+            return JSONResponse(status_code=500, content={"error": "internal_error", "message": "Password change failed"})
     if not is_password_changeable():
         return JSONResponse(
             status_code=400,
@@ -473,6 +880,11 @@ async def auth_change_password(body: ChangePasswordRequest):
 )
 async def auth_logout(request: Request):
     """Clear session cookie."""
+    if saas_enabled():
+        delete_saas_session(request.cookies.get(SAAS_COOKIE_NAME))
+        resp = Response(status_code=204)
+        resp.delete_cookie(key=SAAS_COOKIE_NAME, path="/")
+        return resp
     if is_auth_enabled() and not rotate_session_secret():
         return JSONResponse(
             status_code=500,

@@ -134,12 +134,14 @@ class PortfolioService:
             raise ValueError("name is required")
         market_norm = self._normalize_market(market)
         base_currency_norm = self._normalize_currency(base_currency)
+        from src.saas import current_user_id, saas_enabled
+        effective_owner_id = current_user_id() if saas_enabled() else (owner_id or "").strip() or None
         row = self.repo.create_account(
             name=name_norm,
             broker=(broker or "").strip() or None,
             market=market_norm,
             base_currency=base_currency_norm,
-            owner_id=(owner_id or "").strip() or None,
+            owner_id=effective_owner_id,
         )
         return self._account_to_dict(row)
 
@@ -214,6 +216,7 @@ class PortfolioService:
         dedup_hash: Optional[str] = None,
         note: Optional[str] = None,
     ) -> Dict[str, Any]:
+        self._require_saas_user()
         with self.repo.portfolio_write_session() as session:
             return self._record_trade_in_session(
                 session=session,
@@ -377,6 +380,7 @@ class PortfolioService:
         note: Optional[str] = None,
         source_uid: Optional[str] = None,
     ) -> Dict[str, Any]:
+        self._require_saas_user()
         direction_norm = (direction or "").strip().lower()
         if direction_norm not in VALID_CASH_DIRECTIONS:
             raise ValueError("direction must be in or out")
@@ -434,6 +438,7 @@ class PortfolioService:
         split_ratio: Optional[float] = None,
         note: Optional[str] = None,
     ) -> Dict[str, Any]:
+        self._require_saas_user()
         action_type_norm = (action_type or "").strip().lower()
         if action_type_norm not in VALID_CORPORATE_ACTIONS:
             raise ValueError("action_type must be cash_dividend or split_adjustment")
@@ -478,14 +483,17 @@ class PortfolioService:
             return {"id": int(row.id)}
 
     def delete_trade_event(self, trade_id: int) -> bool:
+        self._require_saas_user()
         with self.repo.portfolio_write_session() as session:
             return self.repo.delete_trade_in_session(session=session, trade_id=trade_id)
 
     def delete_cash_ledger_event(self, entry_id: int) -> bool:
+        self._require_saas_user()
         with self.repo.portfolio_write_session() as session:
             return self.repo.delete_cash_ledger_in_session(session=session, entry_id=entry_id)
 
     def delete_corporate_action_event(self, action_id: int) -> bool:
+        self._require_saas_user()
         with self.repo.portfolio_write_session() as session:
             return self.repo.delete_corporate_action_in_session(session=session, action_id=action_id)
 
@@ -500,6 +508,7 @@ class PortfolioService:
         page: int = 1,
         page_size: int = 20,
     ) -> Dict[str, Any]:
+        self._require_saas_user()
         if account_id is not None:
             self._require_active_account(account_id)
         page, page_size = self._validate_paging(page=page, page_size=page_size)
@@ -544,6 +553,7 @@ class PortfolioService:
         page: int = 1,
         page_size: int = 20,
     ) -> Dict[str, Any]:
+        self._require_saas_user()
         if account_id is not None:
             self._require_active_account(account_id)
         page, page_size = self._validate_paging(page=page, page_size=page_size)
@@ -582,6 +592,7 @@ class PortfolioService:
         page: int = 1,
         page_size: int = 20,
     ) -> Dict[str, Any]:
+        self._require_saas_user()
         if account_id is not None:
             self._require_active_account(account_id)
         page, page_size = self._validate_paging(page=page, page_size=page_size)
@@ -628,6 +639,7 @@ class PortfolioService:
         include_realtime: bool = True,
         read_only: bool = False,
     ) -> Dict[str, Any]:
+        self._require_saas_user()
         """Replay holdings; read-only callers skip live quotes and snapshot writes."""
         as_of_date = as_of or date.today()
         method = self._normalize_cost_method(cost_method)
@@ -774,6 +786,7 @@ class PortfolioService:
         as_of: Optional[date] = None,
     ) -> Dict[str, Any]:
         """Refresh account FX pairs online with stale fallback when fetch fails."""
+        self._require_saas_user()
         as_of_date = as_of or date.today()
         config = get_config()
         refresh_enabled = bool(getattr(config, "portfolio_fx_update_enabled", True))
@@ -1966,6 +1979,13 @@ class PortfolioService:
         if account is None:
             raise ValueError(f"Active account not found: {account_id}")
         return account
+
+    @staticmethod
+    def _require_saas_user() -> None:
+        from src.saas import current_user_id, saas_enabled
+
+        if saas_enabled() and current_user_id() is None:
+            raise ValueError("An authenticated account is required")
 
     def _require_active_account_in_session(self, *, session: Any, account_id: int) -> Any:
         account = self.repo.get_account_in_session(

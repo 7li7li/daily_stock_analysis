@@ -28,6 +28,7 @@ class AlertRepository:
 
     def create_rule(self, fields: Dict[str, Any]) -> AlertRuleRecord:
         with self.db.get_session() as session:
+            fields = self._add_current_owner(fields)
             row = AlertRuleRecord(**fields)
             session.add(row)
             session.commit()
@@ -36,14 +37,18 @@ class AlertRepository:
 
     def get_rule(self, rule_id: int) -> Optional[AlertRuleRecord]:
         with self.db.get_session() as session:
+            conditions = [AlertRuleRecord.id == rule_id]
+            self._add_current_owner_condition(AlertRuleRecord, conditions)
             return session.execute(
-                select(AlertRuleRecord).where(AlertRuleRecord.id == rule_id).limit(1)
+                select(AlertRuleRecord).where(*conditions).limit(1)
             ).scalar_one_or_none()
 
     def update_rule(self, rule_id: int, fields: Dict[str, Any]) -> Optional[AlertRuleRecord]:
         with self.db.get_session() as session:
+            conditions = [AlertRuleRecord.id == rule_id]
+            self._add_current_owner_condition(AlertRuleRecord, conditions)
             row = session.execute(
-                select(AlertRuleRecord).where(AlertRuleRecord.id == rule_id).limit(1)
+                select(AlertRuleRecord).where(*conditions).limit(1)
             ).scalar_one_or_none()
             if row is None:
                 return None
@@ -56,7 +61,9 @@ class AlertRepository:
 
     def delete_rule(self, rule_id: int) -> bool:
         with self.db.get_session() as session:
-            result = session.execute(delete(AlertRuleRecord).where(AlertRuleRecord.id == rule_id))
+            conditions = [AlertRuleRecord.id == rule_id]
+            self._add_current_owner_condition(AlertRuleRecord, conditions)
+            result = session.execute(delete(AlertRuleRecord).where(*conditions))
             session.commit()
             return bool(result.rowcount)
 
@@ -85,6 +92,7 @@ class AlertRepository:
                 conditions.append(AlertRuleRecord.target == target)
         if source:
             conditions.append(AlertRuleRecord.source == source)
+        self._add_current_owner_condition(AlertRuleRecord, conditions)
 
         where_clause = and_(*conditions) if conditions else True
         offset = (page - 1) * page_size
@@ -104,9 +112,15 @@ class AlertRepository:
     def list_enabled_rules(self, *, limit: int = 1000) -> List[AlertRuleRecord]:
         safe_limit = max(1, min(int(limit), 1000))
         with self.db.get_session() as session:
+            from src.saas import current_user_id, saas_enabled
+
+            owner_id = current_user_id() if saas_enabled() else None
+            conditions = [AlertRuleRecord.enabled.is_(True)]
+            if saas_enabled():
+                conditions.append(AlertRuleRecord.user_id == owner_id)
             rows = session.execute(
                 select(AlertRuleRecord)
-                .where(AlertRuleRecord.enabled.is_(True))
+                .where(*conditions)
                 .order_by(desc(AlertRuleRecord.updated_at), desc(AlertRuleRecord.id))
                 .limit(safe_limit)
             ).scalars().all()
@@ -116,6 +130,7 @@ class AlertRepository:
         self._validate_trigger_fields(fields)
 
         with self.db.get_session() as session:
+            fields = self._add_current_owner(fields)
             row = AlertTriggerRecord(**fields)
             session.add(row)
             session.commit()
@@ -139,12 +154,15 @@ class AlertRepository:
             )
 
         with self.db.get_session() as session:
+            owner_id = self._current_owner()
             query = select(AlertTriggerRecord).where(
                 AlertTriggerRecord.rule_id == rule_id,
                 AlertTriggerRecord.target == fields.get("target"),
                 AlertTriggerRecord.status == "triggered",
                 AlertTriggerRecord.data_timestamp == data_timestamp,
             )
+            if self._saas_enabled():
+                query = query.where(AlertTriggerRecord.user_id == owner_id)
             data_source = fields.get("data_source")
             if data_source is None:
                 query = query.where(AlertTriggerRecord.data_source.is_(None))
@@ -157,7 +175,7 @@ class AlertRepository:
             if existing is not None:
                 return existing, False
 
-            row = AlertTriggerRecord(**fields)
+            row = AlertTriggerRecord(**self._add_current_owner(fields))
             session.add(row)
             session.commit()
             session.refresh(row)
@@ -175,7 +193,7 @@ class AlertRepository:
             raise ValueError("alert notification channel is required")
 
         with self.db.get_session() as session:
-            row = AlertNotificationRecord(**fields)
+            row = AlertNotificationRecord(**self._add_current_owner(fields))
             session.add(row)
             session.commit()
             session.refresh(row)
@@ -191,15 +209,21 @@ class AlertRepository:
     ) -> Optional[AlertCooldownRecord]:
         now_value = now or datetime.now()
         with self.db.get_session() as session:
+            from src.saas import current_user_id, saas_enabled
+
+            owner_id = current_user_id() if saas_enabled() else None
+            conditions = [
+                AlertCooldownRecord.rule_id == rule_id,
+                AlertCooldownRecord.target == target,
+                AlertCooldownRecord.severity == severity,
+                AlertCooldownRecord.state == "active",
+                AlertCooldownRecord.cooldown_until > now_value,
+            ]
+            if saas_enabled():
+                conditions.append(AlertCooldownRecord.user_id == owner_id)
             return session.execute(
                 select(AlertCooldownRecord)
-                .where(
-                    AlertCooldownRecord.rule_id == rule_id,
-                    AlertCooldownRecord.target == target,
-                    AlertCooldownRecord.severity == severity,
-                    AlertCooldownRecord.state == "active",
-                    AlertCooldownRecord.cooldown_until > now_value,
-                )
+                .where(*conditions)
                 .order_by(desc(AlertCooldownRecord.cooldown_until), desc(AlertCooldownRecord.id))
                 .limit(1)
             ).scalar_one_or_none()
@@ -217,13 +241,19 @@ class AlertRepository:
         state: str = "active",
     ) -> AlertCooldownRecord:
         with self.db.get_session() as session:
+            from src.saas import current_user_id, saas_enabled
+
+            owner_id = current_user_id() if saas_enabled() else None
+            conditions = [
+                AlertCooldownRecord.rule_id == rule_id,
+                AlertCooldownRecord.target == target,
+                AlertCooldownRecord.severity == severity,
+            ]
+            if saas_enabled():
+                conditions.append(AlertCooldownRecord.user_id == owner_id)
             row = session.execute(
                 select(AlertCooldownRecord)
-                .where(
-                    AlertCooldownRecord.rule_id == rule_id,
-                    AlertCooldownRecord.target == target,
-                    AlertCooldownRecord.severity == severity,
-                )
+                .where(*conditions)
                 .limit(1)
             ).scalar_one_or_none()
             if row is None:
@@ -232,6 +262,7 @@ class AlertRepository:
                     rule_key=rule_key,
                     target=target,
                     severity=severity,
+                    user_id=owner_id,
                 )
                 session.add(row)
             row.rule_key = rule_key
@@ -252,13 +283,18 @@ class AlertRepository:
         severity: Optional[str],
     ) -> Optional[AlertCooldownRecord]:
         with self.db.get_session() as session:
+            from src.saas import current_user_id, saas_enabled
+
+            owner_id = current_user_id() if saas_enabled() else None
+            conditions = [
+                AlertCooldownRecord.rule_id == rule_id,
+                AlertCooldownRecord.target == target,
+                AlertCooldownRecord.severity == severity,
+            ]
+            if saas_enabled():
+                conditions.append(AlertCooldownRecord.user_id == owner_id)
             return session.execute(
-                select(AlertCooldownRecord)
-                .where(
-                    AlertCooldownRecord.rule_id == rule_id,
-                    AlertCooldownRecord.target == target,
-                    AlertCooldownRecord.severity == severity,
-                )
+                select(AlertCooldownRecord).where(*conditions)
                 .order_by(desc(AlertCooldownRecord.updated_at), desc(AlertCooldownRecord.id))
                 .limit(1)
             ).scalar_one_or_none()
@@ -279,6 +315,7 @@ class AlertRepository:
             conditions.append(AlertTriggerRecord.target == target)
         if status:
             conditions.append(AlertTriggerRecord.status == status)
+        self._add_current_owner_condition(AlertTriggerRecord, conditions)
 
         where_clause = and_(*conditions) if conditions else True
         offset = (page - 1) * page_size
@@ -311,6 +348,7 @@ class AlertRepository:
             conditions.append(AlertNotificationRecord.channel == channel)
         if success is not None:
             conditions.append(AlertNotificationRecord.success.is_(success))
+        self._add_current_owner_condition(AlertNotificationRecord, conditions)
 
         where_clause = and_(*conditions) if conditions else True
         offset = (page - 1) * page_size
@@ -328,3 +366,31 @@ class AlertRepository:
                 .limit(page_size)
             ).scalars().all()
             return list(rows), int(total)
+
+    @staticmethod
+    def _saas_enabled() -> bool:
+        from src.saas import saas_enabled
+
+        return saas_enabled()
+
+    @staticmethod
+    def _current_owner() -> Optional[str]:
+        from src.saas import current_user_id, saas_enabled
+
+        return current_user_id() if saas_enabled() else None
+
+    @classmethod
+    def _add_current_owner(cls, fields: Dict[str, Any]) -> Dict[str, Any]:
+        values = dict(fields)
+        if cls._saas_enabled():
+            owner_id = cls._current_owner()
+            if owner_id is None:
+                raise ValueError("An authenticated account is required")
+            values["user_id"] = owner_id
+        return values
+
+    @classmethod
+    def _add_current_owner_condition(cls, model: Any, conditions: List[Any]) -> None:
+        if cls._saas_enabled():
+            owner_id = cls._current_owner()
+            conditions.append(model.user_id == owner_id)

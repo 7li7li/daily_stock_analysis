@@ -7,7 +7,7 @@ import type { UiTextKey } from '../../i18n/uiText';
 import { cn } from '../../utils/cn';
 
 type ThemeOption = 'light' | 'dark' | 'system';
-type ThemeToggleVariant = 'default' | 'nav' | 'rail';
+type ThemeToggleVariant = 'default' | 'nav' | 'rail' | 'icon';
 
 const THEME_OPTIONS: Array<{
   value: ThemeOption;
@@ -76,6 +76,7 @@ export const ThemeToggle: React.FC<ThemeToggleProps> = ({
   const TriggerIcon = visualTheme === 'light' ? Sun : Moon;
   const isNavVariant = variant === 'nav';
   const isRailVariant = variant === 'rail';
+  const isIconVariant = variant === 'icon';
 
   return (
     <div className={cn('relative', isRailVariant ? 'w-full' : '', wrapperClassName)} ref={containerRef}>
@@ -103,7 +104,7 @@ export const ThemeToggle: React.FC<ThemeToggleProps> = ({
           <span className={labelClassName}>{t('theme.theme')}</span>
         ) : isNavVariant ? (
           collapsed ? null : <span className="truncate text-[1.02rem] font-medium">{t('theme.theme')}</span>
-        ) : (
+        ) : isIconVariant ? null : (
           <span className="hidden sm:inline">{resolveThemeLabel(activeTheme, t)}</span>
         )}
       </button>
@@ -115,7 +116,9 @@ export const ThemeToggle: React.FC<ThemeToggleProps> = ({
           className={cn(
             'z-[100] min-w-[8rem] overflow-hidden rounded-2xl border border-border/70 bg-elevated p-1.5 shadow-[0_24px_48px_rgba(3,8,20,0.32)] backdrop-blur-xl',
             isNavVariant || isRailVariant
-              ? 'absolute bottom-full left-0 mb-2 w-max min-w-[9rem]'
+              ? 'absolute top-full left-0 mt-2 w-max min-w-[9rem]'
+              : isIconVariant
+                ? 'absolute top-full right-0 mt-2 w-max min-w-[9rem]'
               : 'absolute right-0 mt-2'
           )}
         >

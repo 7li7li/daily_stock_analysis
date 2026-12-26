@@ -1426,6 +1426,11 @@ const ChatPage: React.FC = () => {
               {chatError ? <ApiErrorAlert error={chatError.code === 'backend_removed'
                 ? { ...chatError, title: t('settings.agentBackendRemovedLabel'), message: t('settings.agentBackendRemoved') }
                 : chatError} /> : null}
+              {chatError && ['usage_limit_exceeded', 'concurrency_limit_exceeded', 'subscription_inactive'].includes(chatError.code ?? '') ? (
+                <Button variant="secondary" size="sm" onClick={() => navigate('/account')}>
+                  {t('chat.viewAccountUsage')}
+                </Button>
+              ) : null}
               {chatError?.code === 'backend_removed' && (
                 <Button variant="secondary" size="sm" onClick={() => navigate('/settings?category=agent')}>
                   {t('chat.openAgentSettings')}

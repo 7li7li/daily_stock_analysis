@@ -9,7 +9,7 @@ import logging
 import uuid
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
@@ -19,6 +19,26 @@ from src.config import get_config
 from src.services.agent_chat_session_service import AgentChatSessionService
 from src.services.agent_model_service import list_agent_model_deployments
 from src.storage import ChatSessionStateConflict
+from src.saas import saas_enabled
+
+
+def _preparation_failure_event(exc: Exception) -> dict:
+    if isinstance(exc, ChatSessionStateConflict):
+        return {"message": str(exc), "error_code": exc.code}
+    if isinstance(exc, HTTPException):
+        detail = exc.detail
+        if isinstance(detail, dict):
+            message = detail.get("message") or detail.get("error") or "Agent request was not accepted"
+            error_code = detail.get("error") or detail.get("code") or "request_not_accepted"
+        else:
+            message = str(detail) if detail else "Agent request was not accepted"
+            error_code = "request_not_accepted"
+        return {"message": message, "error_code": error_code, "status_code": exc.status_code}
+    return {
+        "message": "Agent request was not accepted",
+        "error_code": "request_not_accepted",
+        "status_code": 500,
+    }
 
 # Tool name -> Chinese display name mapping
 TOOL_DISPLAY_NAMES: Dict[str, str] = {
@@ -44,6 +64,16 @@ TOOL_DISPLAY_NAMES: Dict[str, str] = {
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+def _session_id_for_request(session_id: Optional[str], http_request: Request = None) -> str:
+    """Bind browser chat sessions to their authenticated SaaS owner."""
+    session_id = session_id or str(uuid.uuid4())
+    user = getattr(getattr(http_request, "state", None), "saas_user", None)
+    if user is None:
+        return session_id
+    prefix = f"{user.id}:"
+    return session_id if session_id.startswith(prefix) else f"{prefix}{session_id}"
 
 
 
@@ -277,22 +307,32 @@ async def get_strategies():
 @router.post("/chat", response_model=ChatResponse)
 async def agent_chat(
     request: ChatRequest,
+    http_request: Request = None,
     session_service: AgentChatSessionService = Depends(get_agent_chat_session_service),
 ):
     """Chat with the AI Agent without progress events."""
     config = get_config()
     backend_id = _select_agent_chat_backend(config)
 
-    session_id = request.session_id or str(uuid.uuid4())
+    request_state = getattr(http_request, "state", None)
+    if saas_enabled() and getattr(request_state, "saas_user", None) is None:
+        raise api_error(401, "unauthorized", "Login required")
+
+    session_id = _session_id_for_request(request.session_id, http_request)
+    user = getattr(request_state, "saas_user", None)
+    usage_context = __import__("src.saas", fromlist=["usage_reservation_context"]).usage_reservation_context(
+        user.id if user is not None else None, session_id,
+    )
     
     try:
-        executor, turn, accepted, clarification = await asyncio.to_thread(
-            _prepare_chat_request, request, config, session_id, session_service,
-        )
-        if clarification is not None:
-            result = await asyncio.to_thread(_clarification_result, session_service, accepted, clarification, backend_id)
-        else:
-            result = await asyncio.to_thread(executor.execute_turn, turn)
+        with usage_context:
+            executor, turn, accepted, clarification = await asyncio.to_thread(
+                _prepare_chat_request, request, config, session_id, session_service,
+            )
+            if clarification is not None:
+                result = await asyncio.to_thread(_clarification_result, session_service, accepted, clarification, backend_id)
+            else:
+                result = await asyncio.to_thread(executor.execute_turn, turn)
 
         return ChatResponse(
             success=result.success,
@@ -332,6 +372,7 @@ class SessionMessagesResponse(BaseModel):
 
 @router.get("/chat/sessions", response_model=SessionsResponse)
 async def list_chat_sessions(
+    http_request: Request = None,
     limit: int = 50,
     user_id: Optional[str] = None,
     session_service: AgentChatSessionService = Depends(get_agent_chat_session_service),
@@ -346,17 +387,25 @@ async def list_chat_sessions(
             include the platform prefix, e.g. ``telegram_12345``,
             ``feishu_ou_abc``.
     """
-    sessions = session_service.list_sessions(limit, user_id)
+    user = getattr(getattr(http_request, "state", None), "saas_user", None)
+    if saas_enabled() and user is None:
+        raise api_error(401, "unauthorized", "Login required")
+    effective_user_id = user.id if user is not None else user_id
+    sessions = session_service.list_sessions(limit, effective_user_id)
     return SessionsResponse(sessions=sessions)
 
 
 @router.get("/chat/sessions/{session_id}", response_model=SessionMessagesResponse)
 async def get_chat_session_messages(
     session_id: str,
+    http_request: Request = None,
     limit: int = 100,
     session_service: AgentChatSessionService = Depends(get_agent_chat_session_service),
 ):
     """获取单个会话的完整消息"""
+    if saas_enabled() and getattr(getattr(http_request, "state", None), "saas_user", None) is None:
+        raise api_error(401, "unauthorized", "Login required")
+    session_id = _session_id_for_request(session_id, http_request)
     detail = session_service.get_session_detail(
         session_id,
         limit,
@@ -376,9 +425,13 @@ async def get_chat_session_messages(
 @router.delete("/chat/sessions/{session_id}")
 async def delete_chat_session(
     session_id: str,
+    http_request: Request = None,
     session_service: AgentChatSessionService = Depends(get_agent_chat_session_service),
 ):
     """删除指定会话"""
+    if saas_enabled() and getattr(getattr(http_request, "state", None), "saas_user", None) is None:
+        raise api_error(401, "unauthorized", "Login required")
+    session_id = _session_id_for_request(session_id, http_request)
     count = session_service.delete_session(session_id)
     return {"deleted": count}
 
@@ -391,18 +444,29 @@ class SendChatRequest(BaseModel):
 
 
 @router.post("/chat/send")
-async def send_chat_to_notification(request: SendChatRequest):
+async def send_chat_to_notification(request: SendChatRequest, http_request: Request = None):
     """
     Send chat session content to configured notification channels.
     Uses run_in_executor to avoid blocking the event loop.
     """
     from src.notification import NotificationService
 
+    user = getattr(getattr(http_request, "state", None), "saas_user", None)
+    user_id = user.id if user is not None else None
+
+    def _send() -> Any:
+        if user_id is None:
+            return NotificationService().send_with_results(request.content)
+        from src.saas import reset_current_user, set_current_user
+
+        token = set_current_user(user_id, is_admin=user.role == "admin")
+        try:
+            return NotificationService().send_with_results(request.content)
+        finally:
+            reset_current_user(token)
+
     loop = asyncio.get_running_loop()
-    result = await loop.run_in_executor(
-        None,
-        lambda: NotificationService().send_with_results(request.content),
-    )
+    result = await loop.run_in_executor(None, _send)
     if result.success:
         return {"success": True}
     if result.status == "no_channel":
@@ -486,7 +550,7 @@ class ResearchResponse(BaseModel):
 
 
 @router.post("/research", response_model=ResearchResponse)
-async def agent_research(request: ResearchRequest):
+async def agent_research(request: ResearchRequest, http_request: Request = None):
     """Run a deep-research query via the ResearchAgent.
 
     Similar to the ``/research`` bot command but exposed as a REST endpoint.
@@ -518,12 +582,17 @@ async def agent_research(request: ResearchRequest):
 
         research_timeout = getattr(config, "agent_deep_research_timeout", 180)
 
-        result = await _run_research_in_background(
-            agent,
-            question,
-            context,
-            timeout=research_timeout,
-        )
+        user = getattr(getattr(http_request, "state", None), "saas_user", None)
+        if saas_enabled() and user is None:
+            raise api_error(401, "unauthorized", "Login required")
+        from src.saas import usage_reservation_context
+        with usage_reservation_context(user.id if user is not None else None, str(uuid.uuid4())):
+            result = await _run_research_in_background(
+                agent,
+                question,
+                context,
+                timeout=research_timeout,
+            )
         if getattr(result, "timed_out", False):
             logger.warning("Agent research API timed out: %s", result.error)
             return ResearchResponse(
@@ -541,6 +610,8 @@ async def agent_research(request: ResearchRequest):
             token_usage=result.total_tokens,
             error=result.error if not result.success else None,
         )
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error("Agent research API failed: %s", e)
         logger.exception("Agent research error details:")
@@ -550,6 +621,7 @@ async def agent_research(request: ResearchRequest):
 @router.post("/chat/stream")
 async def agent_chat_stream(
     request: ChatRequest,
+    http_request: Request = None,
     session_service: AgentChatSessionService = Depends(get_agent_chat_session_service),
 ):
     """
@@ -570,10 +642,14 @@ async def agent_chat_stream(
     config = get_config()
     backend_id = _select_agent_chat_backend(config)
 
-    session_id = request.session_id or str(uuid.uuid4())
+    if saas_enabled() and getattr(getattr(http_request, "state", None), "saas_user", None) is None:
+        raise api_error(401, "unauthorized", "Login required")
+
+    session_id = _session_id_for_request(request.session_id, http_request)
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue = asyncio.Queue()
     request_id = request.request_id or str(uuid.uuid4())
+    user = getattr(getattr(http_request, "state", None), "saas_user", None)
 
     def progress_callback(event: dict):
         # Enrich tool events with display names
@@ -584,7 +660,9 @@ async def agent_chat_stream(
 
     def run_sync(executor, turn):
         try:
-            result = executor.execute_turn(turn, progress_callback=progress_callback)
+            from src.saas import usage_reservation_context
+            with usage_reservation_context(user.id if user is not None else None, session_id):
+                result = executor.execute_turn(turn, progress_callback=progress_callback)
             event = {
                 "type": "done",
                 "success": result.success,
@@ -615,17 +693,19 @@ async def agent_chat_stream(
         fut = None
         try:
             try:
-                executor, turn, accepted, clarification = await asyncio.to_thread(
-                    _prepare_chat_request, request, config, session_id, session_service,
-                )
+                from src.saas import usage_reservation_context
+                with usage_reservation_context(user.id if user is not None else None, session_id):
+                    executor, turn, accepted, clarification = await asyncio.to_thread(
+                        _prepare_chat_request, request, config, session_id, session_service,
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.error("Agent request preparation failed: %s", exc, exc_info=True)
+                failure = _preparation_failure_event(exc)
                 event = {
                     "type": "error",
-                    "message": str(exc) if isinstance(exc, ChatSessionStateConflict) else "Agent request was not accepted",
-                    "error_code": exc.code if isinstance(exc, ChatSessionStateConflict) else "request_not_accepted",
+                    **failure,
                     "backend": backend_id,
                     "request_id": request_id,
                     "session_id": session_id,

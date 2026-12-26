@@ -92,6 +92,16 @@ def to_utc_naive_datetime(value: datetime) -> datetime:
     return value
 
 
+def _saas_user_filter(model: Any, conditions: List[Any]) -> List[Any]:
+    """Add the current tenant to a Core-based owned-table query."""
+    from src.saas import current_user_id, saas_enabled
+
+    user_id = current_user_id() if saas_enabled() else None
+    if user_id is not None:
+        conditions.append(model.user_id == user_id)
+    return conditions
+
+
 # === 数据模型定义 ===
 
 class DatabaseSchemaMigration(Base):
@@ -102,6 +112,96 @@ class DatabaseSchemaMigration(Base):
     version = Column(String(64), primary_key=True)
     description = Column(String(255), nullable=False)
     applied_at = Column(DateTime, default=datetime.now, nullable=False, index=True)
+
+
+class SaaSUser(Base):
+    """SaaS account identity and authentication state."""
+
+    __tablename__ = "saas_users"
+
+    id = Column(String(36), primary_key=True)
+    email = Column(String(320), nullable=False, unique=True, index=True)
+    password_hash = Column(String(256), nullable=False)
+    role = Column(String(16), nullable=False, default="user", index=True)
+    is_active = Column(Boolean, nullable=False, default=True, index=True)
+    email_verified_at = Column(DateTime)
+    # Notification channel configuration owned by this account.  SaaS mode
+    # keeps channel credentials out of the shared process environment so each
+    # account can deliver reports and alerts to its own destinations.
+    notification_config = Column(Text, nullable=False, default="{}")
+    created_at = Column(DateTime, nullable=False, default=utc_naive_now, index=True)
+    updated_at = Column(DateTime, nullable=False, default=utc_naive_now, onupdate=utc_naive_now)
+
+
+class SaaSSession(Base):
+    """Revocable, opaque browser session for a SaaS user."""
+
+    __tablename__ = "saas_sessions"
+
+    id = Column(String(64), primary_key=True)
+    user_id = Column(String(36), ForeignKey("saas_users.id", ondelete="CASCADE"), nullable=False, index=True)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    created_at = Column(DateTime, nullable=False, default=utc_naive_now)
+
+
+class SaaSToken(Base):
+    """Single-use email verification and password-reset token hashes."""
+
+    __tablename__ = "saas_tokens"
+
+    token_hash = Column(String(64), primary_key=True)
+    user_id = Column(String(36), ForeignKey("saas_users.id", ondelete="CASCADE"), nullable=False, index=True)
+    purpose = Column(String(24), nullable=False, index=True)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    created_at = Column(DateTime, nullable=False, default=utc_naive_now)
+
+
+class SubscriptionPlan(Base):
+    """Administrator-managed monthly SaaS plan."""
+
+    __tablename__ = "subscription_plans"
+
+    id = Column(String(36), primary_key=True)
+    name = Column(String(80), nullable=False, unique=True)
+    monthly_token_limit = Column(Integer, nullable=False, default=100_000)
+    max_concurrent_tasks = Column(Integer, nullable=False, default=1)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, nullable=False, default=utc_naive_now)
+
+
+class UserSubscription(Base):
+    """The current manually managed subscription assigned to a user."""
+
+    __tablename__ = "user_subscriptions"
+
+    id = Column(String(36), primary_key=True)
+    user_id = Column(String(36), ForeignKey("saas_users.id", ondelete="CASCADE"), nullable=False, index=True)
+    plan_id = Column(String(36), ForeignKey("subscription_plans.id"), nullable=False, index=True)
+    status = Column(String(16), nullable=False, default="active", index=True)
+    period_start = Column(DateTime, nullable=False)
+    period_end = Column(DateTime, nullable=False, index=True)
+    created_at = Column(DateTime, nullable=False, default=utc_naive_now)
+
+
+class UsageReservation(Base):
+    """Temporary quota reservation held by an asynchronous user task."""
+
+    __tablename__ = "usage_reservations"
+
+    id = Column(String(36), primary_key=True)
+    user_id = Column(String(36), ForeignKey("saas_users.id", ondelete="CASCADE"), nullable=False, index=True)
+    task_id = Column(String(64), nullable=False, index=True)
+    period_start = Column(DateTime, nullable=False, index=True)
+    reserved_tokens = Column(Integer, nullable=False)
+    actual_tokens = Column(Integer, nullable=False, default=0)
+    status = Column(String(16), nullable=False, default="active", index=True)
+    created_at = Column(DateTime, nullable=False, default=utc_naive_now)
+
+
+class SaaSUserOwnedMixin:
+    """Common nullable owner column for data created before SaaS mode."""
+
+    user_id = Column(String(36), ForeignKey("saas_users.id", ondelete="SET NULL"), nullable=True, index=True)
 
 
 class StockDaily(Base):
@@ -319,7 +419,7 @@ class FundamentalSnapshot(Base):
         return f"<FundamentalSnapshot(query_id={self.query_id}, code={self.code})>"
 
 
-class ScreeningRun(Base):
+class ScreeningRun(SaaSUserOwnedMixin, Base):
     """A completed built-in screening run persisted by DSA."""
 
     __tablename__ = 'screening_runs'
@@ -345,7 +445,7 @@ class ScreeningRun(Base):
     )
 
 
-class AnalysisHistory(Base):
+class AnalysisHistory(SaaSUserOwnedMixin, Base):
     """
     分析结果历史记录模型
 
@@ -420,7 +520,7 @@ class MarketSentimentSnapshot(Base):
     created_at = Column(DateTime, nullable=False, default=utc_naive_now)
 
 
-class BacktestResult(Base):
+class BacktestResult(SaaSUserOwnedMixin, Base):
     """单条分析记录的回测结果。"""
 
     __tablename__ = 'backtest_results'
@@ -488,7 +588,7 @@ class BacktestResult(Base):
     )
 
 
-class BacktestSummary(Base):
+class BacktestSummary(SaaSUserOwnedMixin, Base):
     """回测汇总指标（按股票或全局）。"""
 
     __tablename__ = 'backtest_summaries'
@@ -543,7 +643,7 @@ class BacktestSummary(Base):
     )
 
 
-class PortfolioAccount(Base):
+class PortfolioAccount(SaaSUserOwnedMixin, Base):
     """Portfolio account metadata."""
 
     __tablename__ = 'portfolio_accounts'
@@ -750,7 +850,7 @@ class PortfolioFxRate(Base):
     )
 
 
-class ConversationMessage(Base):
+class ConversationMessage(SaaSUserOwnedMixin, Base):
     """
     Agent 对话历史记录表
     """
@@ -763,7 +863,7 @@ class ConversationMessage(Base):
     created_at = Column(DateTime, default=datetime.now, index=True)
 
 
-class ConversationSessionState(Base):
+class ConversationSessionState(SaaSUserOwnedMixin, Base):
     """Persisted user selections for an Agent chat session."""
 
     __tablename__ = 'conversation_session_states'
@@ -794,7 +894,7 @@ class ChatSessionStateConflict(Exception):
         super().__init__("Conversation changed; refresh the session before retrying.")
 
 
-class ConversationSummary(Base):
+class ConversationSummary(SaaSUserOwnedMixin, Base):
     """Rolling summary for visible Agent chat history."""
 
     __tablename__ = 'conversation_summaries'
@@ -809,7 +909,7 @@ class ConversationSummary(Base):
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now, index=True)
 
 
-class AgentProviderTurn(Base):
+class AgentProviderTurn(SaaSUserOwnedMixin, Base):
     """Provider protocol trace required for thinking/tool-call roundtrip."""
 
     __tablename__ = 'agent_provider_turns'
@@ -834,7 +934,7 @@ class AgentProviderTurn(Base):
     )
 
 
-class LLMUsage(Base):
+class LLMUsage(SaaSUserOwnedMixin, Base):
     """One row per litellm.completion() call — token-usage audit log."""
 
     __tablename__ = 'llm_usage'
@@ -980,7 +1080,7 @@ _LLM_PROMPT_CACHE_TELEMETRY_COLUMNS = {
 }
 
 
-class AlertRuleRecord(Base):
+class AlertRuleRecord(SaaSUserOwnedMixin, Base):
     """Persisted alert rule managed through the Alert API."""
 
     __tablename__ = 'alert_rules'
@@ -1004,7 +1104,7 @@ class AlertRuleRecord(Base):
     )
 
 
-class AlertTriggerRecord(Base):
+class AlertTriggerRecord(SaaSUserOwnedMixin, Base):
     """Alert trigger history row.
 
     P1 exposes read APIs and table shape; runtime writer integration lands in
@@ -1030,7 +1130,7 @@ class AlertTriggerRecord(Base):
     )
 
 
-class AlertNotificationRecord(Base):
+class AlertNotificationRecord(SaaSUserOwnedMixin, Base):
     """Notification attempt row for alert triggers.
 
     P1 exposes read APIs and table shape; runtime writer integration lands in
@@ -1055,7 +1155,7 @@ class AlertNotificationRecord(Base):
     )
 
 
-class AlertCooldownRecord(Base):
+class AlertCooldownRecord(SaaSUserOwnedMixin, Base):
     """Persisted alert cooldown state for DB-managed alert rules."""
 
     __tablename__ = 'alert_cooldowns'
@@ -1077,7 +1177,7 @@ class AlertCooldownRecord(Base):
     )
 
 
-class DecisionSignalRecord(Base):
+class DecisionSignalRecord(SaaSUserOwnedMixin, Base):
     """Persisted AI decision signal asset for Issue #1390 P1."""
 
     __tablename__ = 'decision_signals'
@@ -1171,7 +1271,7 @@ class DecisionSignalRecord(Base):
     )
 
 
-class DecisionSignalOutcomeRecord(Base):
+class DecisionSignalOutcomeRecord(SaaSUserOwnedMixin, Base):
     """Signal-level forward outcome for Issue #1390 P5."""
 
     __tablename__ = 'decision_signal_outcomes'
@@ -1212,7 +1312,7 @@ class DecisionSignalOutcomeRecord(Base):
     )
 
 
-class DecisionSignalFeedbackRecord(Base):
+class DecisionSignalFeedbackRecord(SaaSUserOwnedMixin, Base):
     """Latest user feedback for a decision signal."""
 
     __tablename__ = 'decision_signal_feedback'
@@ -1226,8 +1326,7 @@ class DecisionSignalFeedbackRecord(Base):
     created_at = Column(DateTime, default=utc_naive_now, index=True)
     updated_at = Column(DateTime, default=utc_naive_now, onupdate=utc_naive_now, index=True)
 
-
-class SkillOpinionSampleRecord(Base):
+class SkillOpinionSampleRecord(SaaSUserOwnedMixin, Base):
     """Immutable, low-sensitivity skill opinion sample for Issue #1904 P2 PR1."""
 
     __tablename__ = 'skill_opinion_samples'
@@ -1271,7 +1370,7 @@ class SkillOpinionSampleRecord(Base):
     )
 
 
-class SkillOpinionOutcomeRecord(Base):
+class SkillOpinionOutcomeRecord(SaaSUserOwnedMixin, Base):
     """Forward outcome for one immutable skill opinion sample and horizon."""
 
     __tablename__ = 'skill_opinion_outcomes'
@@ -1486,7 +1585,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             self._ensure_intelligence_item_scope_values()
             self._ensure_schema_migration_record()
             self._ensure_intelligence_items_unique_index()
-            self._ensure_chat_session_schema()
+            self._ensure_saas_schema()
 
             self._initialized = True
             logger.info(f"Database initialization completed: {db_url}")
@@ -1629,6 +1728,57 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         self._ensure_schema_migration_record(
             CHAT_STATE_SCHEMA_VERSION,
             "Additive Chat identity, acceptance version and active-stock state",
+        )
+
+    def _ensure_saas_schema(self) -> None:
+        """Create SaaS tables and add nullable ownership to existing private data."""
+        Base.metadata.create_all(self._engine)
+        if inspect(self._engine).has_table("saas_users"):
+            user_columns = {column["name"] for column in inspect(self._engine).get_columns("saas_users")}
+            if "notification_config" not in user_columns:
+                with self._engine.begin() as connection:
+                    connection.exec_driver_sql(
+                        "ALTER TABLE saas_users ADD COLUMN notification_config TEXT NOT NULL DEFAULT '{}'"
+                    )
+        if inspect(self._engine).has_table("usage_reservations"):
+            reservation_columns = {
+                column["name"] for column in inspect(self._engine).get_columns("usage_reservations")
+            }
+            if "actual_tokens" not in reservation_columns:
+                with self._engine.begin() as connection:
+                    connection.exec_driver_sql(
+                        "ALTER TABLE usage_reservations ADD COLUMN actual_tokens INTEGER NOT NULL DEFAULT 0"
+                    )
+        owned_tables = (
+            "screening_runs", "analysis_history", "backtest_results", "backtest_summaries",
+            "portfolio_accounts", "conversation_messages", "conversation_session_states",
+            "conversation_summaries", "agent_provider_turns", "llm_usage", "alert_rules",
+            "alert_triggers", "alert_notifications", "alert_cooldowns", "decision_signals",
+            "decision_signal_outcomes", "decision_signal_feedback", "skill_opinion_samples",
+            "skill_opinion_outcomes",
+        )
+        for table_name in owned_tables:
+            if not inspect(self._engine).has_table(table_name):
+                continue
+            existing = {
+                column["name"] for column in inspect(self._engine).get_columns(table_name)
+            }
+            if "user_id" in existing:
+                continue
+            try:
+                with self._engine.begin() as connection:
+                    connection.exec_driver_sql(
+                        f"ALTER TABLE {table_name} ADD COLUMN user_id VARCHAR(36)"
+                    )
+                    connection.exec_driver_sql(
+                        f"CREATE INDEX IF NOT EXISTS ix_{table_name}_user_id ON {table_name} (user_id)"
+                    )
+            except OperationalError as exc:
+                if not self._is_sqlite_duplicate_column_error(exc, "user_id"):
+                    raise
+        self._ensure_schema_migration_record(
+            "2026-12-20-saas-user-isolation-v1",
+            "Additive SaaS identity, subscription, session, quota, and tenant ownership schema",
         )
 
     def _ensure_decision_signal_profile_schema(self) -> None:
@@ -2683,6 +2833,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
         def _write(session: Session) -> int:
             local_saved_count = 0
+            from src.saas import current_user_id, saas_enabled
+            tenant_id = current_user_id() if saas_enabled() else None
 
             for item in response.results:
                 title = (item.title or '').strip()
@@ -2702,7 +2854,10 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 )
 
                 existing = session.execute(
-                    select(NewsIntel).where(NewsIntel.url == url_key)
+                    select(NewsIntel).where(
+                        NewsIntel.url == url_key,
+                        *([NewsIntel.requester_user_id == tenant_id] if tenant_id else []),
+                    )
                 ).scalar_one_or_none()
 
                 if existing:
@@ -2758,7 +2913,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                             query_id=current_query_id or None,
                             query_source=query_ctx.get("query_source"),
                             requester_platform=query_ctx.get("requester_platform"),
-                            requester_user_id=query_ctx.get("requester_user_id"),
+                            requester_user_id=(tenant_id or query_ctx.get("requester_user_id")),
                             requester_user_name=query_ctx.get("requester_user_name"),
                             requester_chat_id=query_ctx.get("requester_chat_id"),
                             requester_message_id=query_ctx.get("requester_message_id"),
@@ -2884,6 +3039,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         normalized_payload["warnings"] = warnings
 
         values = {
+            "user_id": __import__("src.saas", fromlist=["current_user_id", "saas_enabled"]).current_user_id()
+            if __import__("src.saas", fromlist=["saas_enabled"]).saas_enabled() else None,
             "strategy": str(normalized_payload.get("strategy") or "").strip() or "unknown",
             "market": str(normalized_payload.get("market") or "").strip() or "cn",
             "snapshot_source": str(normalized_payload.get("snapshot_source") or "").strip() or None,
@@ -2933,8 +3090,13 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         if normalized_limit <= 0:
             return []
 
-        with self.get_session() as session:
+        from src.saas import tenant_filter_bypass_context
+        with tenant_filter_bypass_context(), self.get_session() as session:
             statement = select(ScreeningRun)
+            from src.saas import current_user_id, saas_enabled
+            owner_id = current_user_id() if saas_enabled() else None
+            if saas_enabled():
+                statement = statement.where(ScreeningRun.user_id == owner_id)
             if strategy:
                 statement = statement.where(ScreeningRun.strategy == str(strategy).strip())
             if market:
@@ -2944,15 +3106,18 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             ).scalars().all()
             return [self._screening_run_to_dict(row, include_result=False) for row in rows]
 
-    def get_screening_run(self, run_id: str) -> Optional[Dict[str, Any]]:
+    def get_screening_run(self, run_id: str, user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Load a completed screening run by its stable run id."""
         normalized_run_id = str(run_id or "").strip()
         if not normalized_run_id:
             return None
-        with self.get_session() as session:
-            row = session.execute(
-                select(ScreeningRun).where(ScreeningRun.run_id == normalized_run_id)
-            ).scalar_one_or_none()
+        from src.saas import admin_filter_bypass_context, tenant_filter_bypass_context
+        bypass = admin_filter_bypass_context() if user_id is None else tenant_filter_bypass_context()
+        with bypass, self.get_session() as session:
+            statement = select(ScreeningRun).where(ScreeningRun.run_id == normalized_run_id)
+            if user_id is not None:
+                statement = statement.where(ScreeningRun.user_id == user_id)
+            row = session.execute(statement).scalar_one_or_none()
             if row is None:
                 return None
             return self._screening_run_to_dict(row, include_result=True)
@@ -3049,12 +3214,15 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         cutoff_date = datetime.now() - timedelta(days=days)
 
         with self.get_session() as session:
+            from src.saas import current_user_id, saas_enabled
             results = session.execute(
                 select(NewsIntel)
                 .where(
                     and_(
                         NewsIntel.code == code,
-                        NewsIntel.fetched_at >= cutoff_date
+                        NewsIntel.fetched_at >= cutoff_date,
+                        *([NewsIntel.requester_user_id == current_user_id()]
+                          if saas_enabled() and current_user_id() else []),
                     )
                 )
                 .order_by(desc(NewsIntel.fetched_at))
@@ -3077,12 +3245,17 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         from sqlalchemy import func
 
         with self.get_session() as session:
+            from src.saas import current_user_id, saas_enabled
             results = session.execute(
                 select(NewsIntel)
-                .where(NewsIntel.query_id == query_id)
+                .where(
+                    NewsIntel.query_id == query_id,
+                    *([NewsIntel.requester_user_id == current_user_id()]
+                      if saas_enabled() and current_user_id() else []),
+                )
                 .order_by(
                     desc(func.coalesce(NewsIntel.published_date, NewsIntel.fetched_at)),
-                    desc(NewsIntel.fetched_at)
+                    desc(NewsIntel.fetched_at),
                 )
                 .limit(limit)
             ).scalars().all()
@@ -3247,6 +3420,13 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
         with self.get_session() as session:
             conditions = []
+            from src.saas import current_user_id, saas_enabled
+
+            tenant_id = current_user_id() if saas_enabled() else None
+            if saas_enabled() and tenant_id is None:
+                return 0
+            if saas_enabled():
+                conditions.append(AnalysisHistory.user_id == tenant_id)
 
             if query_id:
                 conditions.append(AnalysisHistory.query_id == query_id)
@@ -3286,12 +3466,16 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             return None
 
         with self.get_session() as session:
+            from src.saas import current_user_id, saas_enabled
+
+            tenant_id = current_user_id() if saas_enabled() else None
             return session.execute(
                 select(AnalysisHistory.id)
                 .where(
                     AnalysisHistory.query_id == query_id,
                     AnalysisHistory.code == code,
                     AnalysisHistory.report_type == report_type,
+                    *([AnalysisHistory.user_id == tenant_id] if saas_enabled() else []),
                 )
                 .order_by(desc(AnalysisHistory.created_at), desc(AnalysisHistory.id))
                 .limit(1)
@@ -3324,6 +3508,11 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         
         with self.get_session() as session:
             conditions = []
+            from src.saas import current_user_id, saas_enabled
+
+            tenant_id = current_user_id() if saas_enabled() else None
+            if saas_enabled():
+                conditions.append(AnalysisHistory.user_id == tenant_id)
             
             if code:
                 if isinstance(code, list):
@@ -3374,8 +3563,14 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             AnalysisHistory 对象，不存在返回 None
         """
         with self.get_session() as session:
+            from src.saas import current_user_id, saas_enabled
+
+            tenant_id = current_user_id() if saas_enabled() else None
             result = session.execute(
-                select(AnalysisHistory).where(AnalysisHistory.id == record_id)
+                select(AnalysisHistory).where(
+                    AnalysisHistory.id == record_id,
+                    *([AnalysisHistory.user_id == tenant_id] if saas_enabled() else []),
+                )
             ).scalars().first()
             return result
 
@@ -3398,9 +3593,15 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             return 0
 
         def _write(session: Session) -> int:
+            from src.saas import current_user_id, saas_enabled
+
+            tenant_id = current_user_id() if saas_enabled() else None
+            history_conditions = [AnalysisHistory.id.in_(ids)]
+            if tenant_id:
+                history_conditions.append(AnalysisHistory.user_id == tenant_id)
             existing_ids = sorted(
                 session.execute(
-                    select(AnalysisHistory.id).where(AnalysisHistory.id.in_(ids))
+                    select(AnalysisHistory.id).where(*history_conditions)
                 ).scalars().all()
             )
             if not existing_ids:
@@ -3412,6 +3613,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                         and_(
                             DecisionSignalRecord.source_type == "analysis",
                             DecisionSignalRecord.source_report_id.in_(existing_ids),
+                            *([DecisionSignalRecord.user_id == tenant_id] if tenant_id else []),
                         )
                     )
                 ).scalars().all()
@@ -3431,12 +3633,16 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     delete(DecisionSignalRecord).where(DecisionSignalRecord.id.in_(linked_signal_ids))
                 )
             session.execute(
-                delete(BacktestResult).where(BacktestResult.analysis_history_id.in_(existing_ids))
+                delete(BacktestResult).where(
+                    BacktestResult.analysis_history_id.in_(existing_ids),
+                    *([BacktestResult.user_id == tenant_id] if tenant_id else []),
+                )
             )
             linked_skill_sample_ids = sorted(
                 session.execute(
                     select(SkillOpinionSampleRecord.id).where(
-                        SkillOpinionSampleRecord.analysis_history_id.in_(existing_ids)
+                        SkillOpinionSampleRecord.analysis_history_id.in_(existing_ids),
+                        *([SkillOpinionSampleRecord.user_id == tenant_id] if tenant_id else []),
                     )
                 ).scalars().all()
             )
@@ -3450,7 +3656,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 )
             session.execute(
                 delete(SkillOpinionSampleRecord).where(
-                    SkillOpinionSampleRecord.analysis_history_id.in_(existing_ids)
+                    SkillOpinionSampleRecord.analysis_history_id.in_(existing_ids),
+                    *([SkillOpinionSampleRecord.user_id == tenant_id] if tenant_id else []),
                 )
             )
             result = session.execute(
@@ -3470,7 +3677,10 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         if not code_groups:
             return {}
 
-        grouped = select(AnalysisHistory.code, func.count()).group_by(AnalysisHistory.code)
+        history_table = AnalysisHistory.__table__
+        grouped = select(history_table.c.code, func.count()).group_by(history_table.c.code)
+        conditions: List[Any] = []
+        _saas_user_filter(AnalysisHistory, conditions)
         counts_by_code: Dict[str, int] = {}
         with self.get_session() as session:
             if all(code_groups.values()):
@@ -3479,11 +3689,11 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 batch_size = 900
                 for offset in range(0, len(codes), batch_size):
                     batch = codes[offset:offset + batch_size]
-                    rows = session.execute(grouped.where(AnalysisHistory.code.in_(batch)))
+                    rows = session.execute(grouped.where(*conditions, history_table.c.code.in_(batch)))
                     counts_by_code.update(rows.tuples().all())
             else:
                 # An empty history filter (possible for old blank codes) counts all rows.
-                counts_by_code.update(session.execute(grouped).tuples().all())
+                counts_by_code.update(session.execute(grouped.where(*conditions) if conditions else grouped).tuples().all())
 
         total = sum(counts_by_code.values())
         return {
@@ -3514,12 +3724,17 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             每条股票最新一条 AnalysisHistory 记录列表
         """
         with self.get_session() as session:
+            from src.saas import current_user_id, saas_enabled
+
+            tenant_id = current_user_id() if saas_enabled() else None
             subq = (
                 select(
                     AnalysisHistory.code,
                     func.max(AnalysisHistory.id).label("max_id"),
                 )
             )
+            if saas_enabled():
+                subq = subq.where(AnalysisHistory.user_id == tenant_id)
             if start_date:
                 subq = subq.where(
                     AnalysisHistory.created_at >= datetime.combine(start_date, datetime.min.time())
@@ -3561,7 +3776,14 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
     ) -> Tuple[List[Tuple[AnalysisHistory, int]], Dict[str, int]]:
         """Read daily representatives and latest IDs in one SQLite snapshot."""
         history = AnalysisHistory.__table__
-        eligible = or_(history.c.report_type.is_(None), history.c.report_type != "market_review")
+        from src.saas import current_user_id, saas_enabled
+
+        tenant_id = current_user_id() if saas_enabled() else None
+        eligible_conditions = [
+            or_(history.c.report_type.is_(None), history.c.report_type != "market_review")
+        ]
+        if tenant_id:
+            eligible_conditions.append(history.c.user_id == tenant_id)
         daily = (
             select(
                 history.c.code,
@@ -3569,7 +3791,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 func.count().label("day_count"),
             )
             .where(
-                eligible,
+                *eligible_conditions,
                 history.c.code != "MARKET",
                 history.c.created_at >= day_start,
                 history.c.created_at < day_end,
@@ -3593,7 +3815,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
 
         latest = (
             select(history.c.id)
-            .where(history.c.code == codes.c.code, eligible)
+            .where(history.c.code == codes.c.code, *eligible_conditions)
             .order_by(history.c.id.desc())
             .limit(1)
             .correlate(codes)
@@ -3630,22 +3852,28 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         Keep the per-code aggregate narrow and load full reports only for page IDs.
         """
         history = AnalysisHistory.__table__
+        from src.saas import current_user_id, saas_enabled
+
+        tenant_id = current_user_id() if saas_enabled() else None
         eligible = and_(
             or_(history.c.report_type.is_(None), history.c.report_type != "market_review"),
             history.c.code.not_in(("", "MARKET")),
         )
+        eligible_conditions = [eligible]
+        if tenant_id:
+            eligible_conditions.append(history.c.user_id == tenant_id)
         stats = (
             select(
                 history.c.code, func.max(history.c.id).label("last_id"),
                 func.count().label("code_count"),
             )
-            .where(eligible)
+            .where(*eligible_conditions)
             .group_by(history.c.code)
             .cte("history_by_code")
         )
         page = (
             select(history.c.id, history.c.code)
-            .where(eligible)
+            .where(*eligible_conditions)
             .order_by(history.c.created_at.desc(), history.c.id.desc())
             .offset(offset)
             .limit(limit)
@@ -4134,7 +4362,12 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
     ) -> str:
         """Bind an instance before preparation, without accepting any business state."""
         def write(session: Session) -> str:
+            from src.saas import current_user_id, saas_enabled
+
+            tenant_id = current_user_id() if saas_enabled() else None
             state = session.get(ConversationSessionState, session_id)
+            if tenant_id and state is not None and state.user_id != tenant_id:
+                raise ChatSessionStateConflict()
             if expected_generation is not None and (
                 state is None or state.session_generation != expected_generation
             ):
@@ -4143,13 +4376,17 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 state = ConversationSessionState(
                     session_id=session_id, selected_skill_ids_json="null",
                     session_generation=str(uuid.uuid4()),
+                    user_id=tenant_id,
                 )
                 session.add(state)
             elif state.session_generation is None:
                 generation = str(uuid.uuid4())
-                session.execute(ConversationSessionState.__table__.update().where(
-                    ConversationSessionState.session_id == session_id
-                ).values(session_generation=generation, updated_at=ConversationSessionState.updated_at))
+                conditions = [ConversationSessionState.session_id == session_id]
+                if tenant_id:
+                    conditions.append(ConversationSessionState.user_id == tenant_id)
+                session.execute(ConversationSessionState.__table__.update().where(*conditions).values(
+                    session_generation=generation, updated_at=ConversationSessionState.updated_at,
+                ))
                 return generation
             return state.session_generation
 
@@ -4166,14 +4403,23 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             if self._is_sqlite_engine:
                 session.connection().exec_driver_sql("BEGIN")
             state = session.get(ConversationSessionState, session_id)
+            from src.saas import current_user_id, saas_enabled
+
+            tenant_id = current_user_id() if saas_enabled() else None
+            if tenant_id and state is not None and state.user_id != tenant_id:
+                raise ValueError("Conversation session not found")
+            message_conditions = [ConversationMessage.session_id == session_id]
+            if tenant_id:
+                message_conditions.append(ConversationMessage.user_id == tenant_id)
             messages = session.execute(select(ConversationMessage).where(
-                ConversationMessage.session_id == session_id,
+                *message_conditions,
             ).order_by(ConversationMessage.created_at, ConversationMessage.id)).scalars().all()
             users = [message for message in messages if message.role == "user"]
             last_accepted = next((message for message in users if state is not None and
                                   message.id == state.last_accepted_user_message_id), None)
             summary = session.execute(select(ConversationSummary).where(
-                ConversationSummary.session_id == session_id
+                ConversationSummary.session_id == session_id,
+                *([ConversationSummary.user_id == tenant_id] if tenant_id else []),
             )).scalar_one_or_none()
             return {
                 "session_id": session_id,
@@ -4215,7 +4461,12 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         session_id = snapshot["session_id"]
 
         def write(session: Session) -> Dict[str, Any]:
+            from src.saas import current_user_id, saas_enabled
+
+            tenant_id = current_user_id() if saas_enabled() else None
             state = session.get(ConversationSessionState, session_id)
+            if tenant_id and (state is None or state.user_id != tenant_id):
+                raise ChatSessionStateConflict()
             if (
                 state is None or not snapshot["session_generation"]
                 or state.session_generation != snapshot["session_generation"]
@@ -4318,8 +4569,10 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             msg = ConversationMessage(
                 session_id=session_id,
                 role=role,
-                content=content
+                content=content,
             )
+            from src.saas import current_user_id, saas_enabled
+            msg.user_id = current_user_id() if saas_enabled() else None
             session.add(msg)
             session.flush()
             return int(msg.id)
@@ -4342,6 +4595,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         session: Session, session_id: str, content: str, selected_skill_ids: Optional[List[str]],
     ) -> ConversationMessage:
         msg = ConversationMessage(session_id=session_id, role="user", content=content)
+        from src.saas import current_user_id, saas_enabled
+        msg.user_id = current_user_id() if saas_enabled() else None
         session.add(msg)
         session.flush()
         if selected_skill_ids is not None:
@@ -4349,6 +4604,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             values = {"session_id": session_id,
                       "selected_skill_ids_json": json.dumps(selected_skill_ids, ensure_ascii=False),
                       "created_at": now, "updated_at": now}
+            from src.saas import current_user_id, saas_enabled
+            values["user_id"] = current_user_id() if saas_enabled() else None
             session.execute(sqlite_insert(ConversationSessionState).values(**values).on_conflict_do_update(
                 index_elements=["session_id"],
                 set_={"selected_skill_ids_json": values["selected_skill_ids_json"], "updated_at": now},
@@ -4395,6 +4652,11 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         """Return the saved Skill selection, or None when the session has no state row."""
         with self.session_scope() as session:
             state = session.get(ConversationSessionState, session_id)
+            from src.saas import current_user_id, saas_enabled
+
+            tenant_id = current_user_id() if saas_enabled() else None
+            if tenant_id and state is not None and state.user_id != tenant_id:
+                return None
             if state is None:
                 return None
             return json.loads(state.selected_skill_ids_json)
@@ -4404,8 +4666,12 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         获取 Agent 对话历史
         """
         with self.session_scope() as session:
+            from src.saas import current_user_id, saas_enabled
+
+            tenant_id = current_user_id() if saas_enabled() else None
             stmt = select(ConversationMessage).filter(
-                ConversationMessage.session_id == session_id
+                ConversationMessage.session_id == session_id,
+                *([ConversationMessage.user_id == tenant_id] if tenant_id else []),
             ).order_by(ConversationMessage.created_at.desc(), ConversationMessage.id.desc()).limit(limit)
             messages = session.execute(stmt).scalars().all()
 
@@ -4415,11 +4681,15 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
     def get_visible_conversation_messages(self, session_id: str, limit: Optional[int] = None) -> List[Dict[str, Any]]:
         """Return visible user/assistant conversation messages in chronological order."""
         with self.session_scope() as session:
+            from src.saas import current_user_id, saas_enabled
+
+            tenant_id = current_user_id() if saas_enabled() else None
             stmt = (
                 select(ConversationMessage)
                 .where(
                     and_(
                         ConversationMessage.session_id == session_id,
+                        *([ConversationMessage.user_id == tenant_id] if tenant_id else []),
                         ConversationMessage.role.in_(["user", "assistant"]),
                     )
                 )
@@ -4448,8 +4718,12 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
     def get_conversation_summary(self, session_id: str) -> Optional[Dict[str, Any]]:
         """Return the rolling summary for a conversation session, if present."""
         with self.session_scope() as session:
+            from src.saas import current_user_id, saas_enabled
+
+            tenant_id = current_user_id() if saas_enabled() else None
             stmt = select(ConversationSummary).where(
-                ConversationSummary.session_id == session_id
+                ConversationSummary.session_id == session_id,
+                *([ConversationSummary.user_id == tenant_id] if tenant_id else []),
             )
             row = session.execute(stmt).scalar_one_or_none()
             if row is None:
@@ -4656,6 +4930,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             now = datetime.now()
             values = {
                 "session_id": session_id,
+                "user_id": __import__("src.saas", fromlist=["current_user_id", "saas_enabled"]).current_user_id()
+                if __import__("src.saas", fromlist=["saas_enabled"]).saas_enabled() else None,
                 "summary": summary,
                 "covered_message_id": int(covered_message_id or 0),
                 "source_message_count": int(source_message_count or 0),
@@ -4706,6 +4982,9 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         from sqlalchemy import func
 
         with self.session_scope() as session:
+            from src.saas import current_user_id, saas_enabled
+
+            tenant_id = current_user_id() if saas_enabled() else None
             normalized_prefix = None
             if session_prefix:
                 normalized_prefix = session_prefix if session_prefix.endswith(":") else f"{session_prefix}:"
@@ -4721,6 +5000,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 )
             )
             conditions = []
+            if tenant_id:
+                conditions.append(ConversationMessage.user_id == tenant_id)
             if normalized_prefix:
                 conditions.append(ConversationMessage.session_id.startswith(normalized_prefix))
             if exact_ids:
@@ -4745,6 +5026,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                         and_(
                             ConversationMessage.session_id == sid,
                             ConversationMessage.role == "user",
+                            *([ConversationMessage.user_id == tenant_id] if tenant_id else []),
                         )
                     )
                     .order_by(ConversationMessage.created_at, ConversationMessage.id)
@@ -4766,9 +5048,15 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         获取单个会话的完整消息列表（用于前端恢复历史）
         """
         with self.session_scope() as session:
+            from src.saas import current_user_id, saas_enabled
+
+            tenant_id = current_user_id() if saas_enabled() else None
             stmt = (
                 select(ConversationMessage)
-                .where(ConversationMessage.session_id == session_id)
+                .where(
+                    ConversationMessage.session_id == session_id,
+                    *([ConversationMessage.user_id == tenant_id] if tenant_id else []),
+                )
                 .order_by(ConversationMessage.created_at, ConversationMessage.id)
                 .limit(limit)
             )
@@ -4791,25 +5079,35 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             删除的消息数
         """
         def write(session: Session) -> int:
+            from src.saas import current_user_id, saas_enabled
+
+            tenant_id = current_user_id() if saas_enabled() else None
+            conditions = [ConversationSessionState.session_id == session_id]
+            if tenant_id:
+                conditions.append(ConversationSessionState.user_id == tenant_id)
+            owned_state_id = session.execute(
+                select(ConversationSessionState.session_id).where(*conditions)
+            ).scalar_one_or_none()
+            if tenant_id and owned_state_id is None:
+                return 0
+            message_conditions = [ConversationMessage.session_id == session_id]
+            summary_conditions = [ConversationSummary.session_id == session_id]
+            provider_conditions = [AgentProviderTurn.session_id == session_id]
+            if tenant_id:
+                message_conditions.append(ConversationMessage.user_id == tenant_id)
+                summary_conditions.append(ConversationSummary.user_id == tenant_id)
+                provider_conditions.append(AgentProviderTurn.user_id == tenant_id)
             session.execute(
-                delete(ConversationSessionState).where(
-                    ConversationSessionState.session_id == session_id
-                )
+                delete(ConversationSessionState).where(*conditions)
             )
             session.execute(
-                delete(AgentProviderTurn).where(
-                    AgentProviderTurn.session_id == session_id
-                )
+                delete(AgentProviderTurn).where(*provider_conditions)
             )
             session.execute(
-                delete(ConversationSummary).where(
-                    ConversationSummary.session_id == session_id
-                )
+                delete(ConversationSummary).where(*summary_conditions)
             )
             result = session.execute(
-                delete(ConversationMessage).where(
-                    ConversationMessage.session_id == session_id
-                )
+                delete(ConversationMessage).where(*message_conditions)
             )
             return result.rowcount
 
@@ -4827,6 +5125,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         completion_tokens: int,
         total_tokens: int,
         stock_code: Optional[str] = None,
+        user_id: Optional[str] = None,
         **telemetry: Any,
     ) -> None:
         """Append one LLM call record to llm_usage."""
@@ -4837,17 +5136,29 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": total_tokens,
+            "user_id": user_id or __import__("src.saas", fromlist=["current_user_id"]).current_user_id(),
         }
+        if __import__("src.saas", fromlist=["saas_enabled"]).saas_enabled() and not row_values["user_id"]:
+            raise ValueError("An authenticated account is required to record model usage")
         for column in _LLM_USAGE_TELEMETRY_COLUMN_SQL:
             row_values[column] = None if column in _LLM_USAGE_DROPPED_FREE_TEXT_COLUMNS else telemetry.get(column)
         row = LLMUsage(**row_values)
         with self.session_scope() as session:
             session.add(row)
+            session.flush()
+        reservation_id = __import__("src.saas", fromlist=["current_usage_reservation"]).current_usage_reservation()
+        if reservation_id:
+            user_id_for_usage = row_values.get("user_id")
+            __import__("src.saas", fromlist=["consume_usage"]).consume_usage(
+                reservation_id,
+                int(total_tokens or 0),
+            )
 
     def get_llm_usage_summary(
         self,
         from_dt: datetime,
         to_dt: datetime,
+        user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Return aggregated token usage between from_dt and to_dt.
 
@@ -4863,6 +5174,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 LLMUsage.called_at >= from_dt,
                 LLMUsage.called_at <= to_dt,
             )
+            if user_id is not None:
+                base_filter = and_(base_filter, LLMUsage.user_id == user_id)
 
             # Overall totals
             totals = session.execute(
@@ -4936,6 +5249,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         from_dt: datetime,
         to_dt: datetime,
         limit: int = 50,
+        user_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Return recent LLM usage audit rows between from_dt and to_dt.
 
@@ -4945,8 +5259,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         """
         normalized_limit = max(1, min(int(limit or 50), 200))
         with self.session_scope() as session:
-            rows = session.execute(
-                select(
+            statement = select(
                     LLMUsage.id,
                     LLMUsage.call_type,
                     LLMUsage.model,
@@ -4956,14 +5269,16 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     LLMUsage.total_tokens,
                     LLMUsage.called_at,
                 )
-                .where(
+            statement = statement.where(
                     and_(
                         LLMUsage.called_at >= from_dt,
                         LLMUsage.called_at <= to_dt,
                     )
                 )
-                .order_by(desc(LLMUsage.called_at), desc(LLMUsage.id))
-                .limit(normalized_limit)
+            if user_id is not None:
+                statement = statement.where(LLMUsage.user_id == user_id)
+            rows = session.execute(
+                statement.order_by(desc(LLMUsage.called_at), desc(LLMUsage.id)).limit(normalized_limit)
             ).all()
 
         return [
@@ -4992,6 +5307,7 @@ def persist_llm_usage(
     model: str,
     call_type: str,
     stock_code: Optional[str] = None,
+    user_id: Optional[str] = None,
 ) -> None:
     """Fire-and-forget: write one LLM call record to llm_usage. Never raises."""
     try:
@@ -5052,6 +5368,7 @@ def persist_llm_usage(
             completion_tokens=completion_tokens,
             total_tokens=total_tokens,
             stock_code=stock_code,
+            user_id=user_id,
             **telemetry,
         )
     except Exception as exc:

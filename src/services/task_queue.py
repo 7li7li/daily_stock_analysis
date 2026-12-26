@@ -139,6 +139,8 @@ class TaskInfo:
     # Internal batch-frozen UTC cutoff strictly scoped to cross-asset cache reuse
     # (never overrides stock analysis execution-time current_time).
     cross_asset_reference_time: Optional[datetime] = None
+    user_id: Optional[str] = None
+    usage_reservation_id: Optional[str] = None
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert task info into an API-friendly dictionary."""
@@ -159,6 +161,7 @@ class TaskInfo:
             "original_query": self.original_query,
             "selection_source": self.selection_source,
             "skills": self.skills,
+            "user_id": self.user_id,
         }
         if self.region is not None:
             payload["region"] = self.region
@@ -195,6 +198,8 @@ class TaskInfo:
             analysis_target=self.analysis_target,
             asset_type=self.asset_type,
             cross_asset_reference_time=self.cross_asset_reference_time,
+            user_id=self.user_id,
+            usage_reservation_id=self.usage_reservation_id,
         )
 
 
@@ -395,6 +400,7 @@ class AnalysisTaskQueue:
         skills: Optional[List[str]] = None,
         report_language: Optional[str] = None,
         analysis_target: Optional[Any] = None,
+        user_id: Optional[str] = None,
     ) -> TaskInfo:
         """
         Submit a single analysis task.
@@ -433,6 +439,7 @@ class AnalysisTaskQueue:
             skills=skills,
             report_language=report_language,
             analysis_targets=([analysis_target] if analysis_target is not None else None),
+            user_id=user_id,
         )
         if duplicates:
             raise duplicates[0]
@@ -453,6 +460,8 @@ class AnalysisTaskQueue:
         skills: Optional[List[str]] = None,
         report_language: Optional[str] = None,
         analysis_targets: Optional[List[Any]] = None,
+        user_id: Optional[str] = None,
+        usage_reservation_ids: Optional[List[Optional[str]]] = None,
     ) -> Tuple[List[TaskInfo], List[DuplicateTaskError]]:
         """
         Submit analysis tasks in batch.
@@ -498,13 +507,24 @@ class AnalysisTaskQueue:
         with self._data_lock:
             for idx, stock_code in enumerate(canonical_codes):
                 analysis_target = targets_by_index.get(idx)
-                dedupe_key = _dedupe_task_key(stock_code, analysis_target)
+                base_dedupe_key = _dedupe_task_key(stock_code, analysis_target)
+                dedupe_key = f"{user_id}:{base_dedupe_key}" if user_id else base_dedupe_key
                 if dedupe_key in self._analyzing_stocks:
                     existing_task_id = self._analyzing_stocks[dedupe_key]
                     duplicates.append(DuplicateTaskError(stock_code, existing_task_id))
                     continue
 
                 task_id = uuid.uuid4().hex
+                usage_reservation_id = None
+                if user_id:
+                    if usage_reservation_ids:
+                        usage_reservation_id = usage_reservation_ids.pop(0)
+                        if usage_reservation_id:
+                            from src.saas import bind_reservation_task
+                            bind_reservation_task(usage_reservation_id, task_id)
+                    else:
+                        from src.saas import reserve_usage
+                        usage_reservation_id = reserve_usage(user_id, task_id)
                 task_skills = list(skills) if skills is not None else None
                 task_info = TaskInfo(
                     task_id=task_id,
@@ -525,6 +545,8 @@ class AnalysisTaskQueue:
                     analysis_target=analysis_target,
                     asset_type=asset_type_from_analysis_target(analysis_target),
                     cross_asset_reference_time=batch_cross_asset_reference_time,
+                    user_id=user_id,
+                    usage_reservation_id=usage_reservation_id,
                 )
                 self._tasks[task_id] = task_info
                 self._analyzing_stocks[dedupe_key] = task_id
@@ -540,8 +562,17 @@ class AnalysisTaskQueue:
                         task_skills,
                         report_language,
                         analysis_target,
+                        user_id,
+                        usage_reservation_id,
                     )
                 except Exception:
+                    if usage_reservation_id:
+                        from src.saas import release_usage
+                        release_usage(usage_reservation_id)
+                    if usage_reservation_ids:
+                        from src.saas import release_usage
+                        for reservation_id in usage_reservation_ids:
+                            release_usage(reservation_id)
                     # Roll back the current batch to avoid partial submission.
                     self._rollback_submitted_tasks_locked(created_task_ids + [task_id])
                     raise
@@ -570,6 +601,8 @@ class AnalysisTaskQueue:
         task_id: Optional[str] = None,
         trace_id: Optional[str] = None,
         region: Optional[str] = None,
+        user_id: Optional[str] = None,
+        usage_reservation_id: Optional[str] = None,
     ) -> TaskInfo:
         """
         Submit a generic background callable with task lifecycle tracking.
@@ -587,6 +620,8 @@ class AnalysisTaskQueue:
             message=message,
             report_type=report_type,
             region=region,
+            user_id=user_id,
+            usage_reservation_id=usage_reservation_id,
         )
 
         with self._data_lock:
@@ -596,6 +631,9 @@ class AnalysisTaskQueue:
             try:
                 future = self.executor.submit(self._execute_background_task, task_id, run_task)
             except Exception:
+                if usage_reservation_id:
+                    from src.saas import release_usage
+                    release_usage(usage_reservation_id)
                 del self._tasks[task_id]
                 raise
 
@@ -613,6 +651,9 @@ class AnalysisTaskQueue:
 
             task = self._tasks.pop(task_id, None)
             if task:
+                if task.usage_reservation_id:
+                    from src.saas import release_usage
+                    release_usage(task.usage_reservation_id)
                 # 使用 submit 时固化的 dedupe_key（若存在），避免按 code 重算
                 # 与提交路径不一致导致 _analyzing_stocks 残留。
                 dedupe_key = task.dedupe_key or _dedupe_task_key(
@@ -635,6 +676,16 @@ class AnalysisTaskQueue:
         with self._data_lock:
             task = self._tasks.get(task_id)
             return task.copy() if task else None
+
+    def get_task_for_user(self, task_id: str, user_id: Optional[str]) -> Optional[TaskInfo]:
+        """Return a task only when it belongs to the requesting SaaS user."""
+        task = self.get_task(task_id)
+        if task is None:
+            return None
+        from src.saas import saas_enabled
+        if saas_enabled() and task.user_id != user_id:
+            return None
+        return task
 
     def append_task_flow_event(
         self,
@@ -674,7 +725,7 @@ class AnalysisTaskQueue:
                 return []
             return copy.deepcopy(task.flow_events)
     
-    def list_pending_tasks(self) -> List[TaskInfo]:
+    def list_pending_tasks(self, *, user_id: Optional[str] = None) -> List[TaskInfo]:
         """
         获取所有进行中的任务（pending + processing）
         
@@ -685,9 +736,10 @@ class AnalysisTaskQueue:
             return [
                 task.copy() for task in self._tasks.values()
                 if task.status in (TaskStatus.PENDING, TaskStatus.PROCESSING, TaskStatus.CANCEL_REQUESTED)
+                and (user_id is None or task.user_id == user_id)
             ]
     
-    def list_all_tasks(self, limit: int = 50) -> List[TaskInfo]:
+    def list_all_tasks(self, limit: int = 50, *, user_id: Optional[str] = None) -> List[TaskInfo]:
         """
         获取所有任务（按创建时间倒序）
         
@@ -699,13 +751,13 @@ class AnalysisTaskQueue:
         """
         with self._data_lock:
             tasks = sorted(
-                self._tasks.values(),
+                (task for task in self._tasks.values() if user_id is None or task.user_id == user_id),
                 key=lambda t: t.created_at,
-                reverse=True
+                reverse=True,
             )
             return [t.copy() for t in tasks[:limit]]
     
-    def get_task_stats(self) -> Dict[str, int]:
+    def get_task_stats(self, *, user_id: Optional[str] = None) -> Dict[str, int]:
         """
         获取任务统计信息
         
@@ -714,13 +766,18 @@ class AnalysisTaskQueue:
         """
         with self._data_lock:
             stats = {
-                "total": len(self._tasks),
+                "total": sum(
+                    1 for task in self._tasks.values()
+                    if user_id is None or task.user_id == user_id
+                ),
                 "pending": 0,
                 "processing": 0,
                 "completed": 0,
                 "failed": 0,
             }
             for task in self._tasks.values():
+                if user_id is not None and task.user_id != user_id:
+                    continue
                 stats[task.status.value] = stats.get(task.status.value, 0) + 1
             return stats
 
@@ -772,6 +829,8 @@ class AnalysisTaskQueue:
         skills: Optional[List[str]] = None,
         report_language: Optional[str] = None,
         analysis_target: Optional[Any] = None,
+        user_id: Optional[str] = None,
+        usage_reservation_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         执行分析任务（在线程池中运行）
@@ -796,6 +855,8 @@ class AnalysisTaskQueue:
             query_source = task.query_source or "api"
             portfolio_context = dict(task.portfolio_context) if isinstance(task.portfolio_context, dict) else None
             cross_asset_reference_time = task.cross_asset_reference_time
+            user_id = task.user_id
+            usage_reservation_id = task.usage_reservation_id
             task.status = TaskStatus.PROCESSING
             task.started_at = datetime.now()
             task.message = "正在分析中..."
@@ -803,7 +864,14 @@ class AnalysisTaskQueue:
         
         self._broadcast_event("task_started", task.to_dict())
         
+        saas_context_token = None
+        saas_usage_token = None
         try:
+            usage_status = "completed"
+            if user_id:
+                from src.saas import set_current_user, set_usage_reservation
+                saas_context_token = set_current_user(user_id)
+                saas_usage_token = set_usage_reservation(usage_reservation_id)
             # 导入分析服务（延迟导入避免循环依赖）
             from src.services.analysis_service import AnalysisService
             
@@ -876,6 +944,7 @@ class AnalysisTaskQueue:
                 raise Exception(service.last_error or "分析返回空结果")
                 
         except Exception as e:
+            usage_status = "failed"
             if "diag_token" in locals():
                 reset_run_diagnostic_context(diag_token)
             error_msg = str(e)
@@ -903,6 +972,14 @@ class AnalysisTaskQueue:
             self._cleanup_old_tasks()
             
             return None
+        finally:
+            if user_id:
+                from src.saas import release_usage, reset_current_user, reset_usage_reservation
+                if "saas_usage_token" in locals():
+                    reset_usage_reservation(saas_usage_token)
+                if saas_context_token is not None:
+                    reset_current_user(saas_context_token)
+                release_usage(usage_reservation_id, status=usage_status)
 
     def _execute_background_task(
         self,
@@ -929,9 +1006,18 @@ class AnalysisTaskQueue:
             task.started_at = datetime.now()
             task.message = "任务执行中"
             task.progress = 10
+            user_id = task.user_id
+            usage_reservation_id = task.usage_reservation_id
             self._broadcast_event("task_started", task.to_dict())
 
+        saas_context_token = None
+        saas_usage_token = None
         try:
+            usage_status = "completed"
+            if user_id:
+                from src.saas import set_current_user, set_usage_reservation
+                saas_context_token = set_current_user(user_id)
+                saas_usage_token = set_usage_reservation(usage_reservation_id)
             diag_token = None
             if get_current_diagnostic_context() is None:
                 diag_token = activate_run_diagnostic_context(
@@ -965,6 +1051,7 @@ class AnalysisTaskQueue:
             return result
 
         except Exception as e:  # pragma: no cover - behavior verified in downstream tests
+            usage_status = "failed"
             error_msg = str(e)
             logger.error(
                 f"[TaskQueue] Custom task failed: {task_id}, error: {error_msg}"
@@ -983,6 +1070,14 @@ class AnalysisTaskQueue:
 
             self._cleanup_old_tasks()
             return None
+        finally:
+            if user_id:
+                from src.saas import release_usage, reset_current_user, reset_usage_reservation
+                if "saas_usage_token" in locals():
+                    reset_usage_reservation(saas_usage_token)
+                if saas_context_token is not None:
+                    reset_current_user(saas_context_token)
+                release_usage(usage_reservation_id, status=usage_status)
     
     def _cleanup_old_tasks(self) -> int:
         """

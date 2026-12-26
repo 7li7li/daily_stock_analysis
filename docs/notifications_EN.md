@@ -6,6 +6,8 @@ This document specifies the P0–P7 notification baseline: supported channels, c
 
 ## Channel Baseline
 
+When `SAAS_MODE` is enabled, administrators continue using the system-level configuration and each account can save separate notification channels from the Account page. Account settings are isolated by login identity, delivery uses the current account's channels, and sensitive credentials are returned masked.
+
 | Channel | Type | Minimal Keys | Advanced Keys | Notes |
 | --- | --- | --- | --- | --- |
 | DingTalk Webhook | Static config | `DINGTALK_WEBHOOK_URL` | `DINGTALK_SECRET` | Supports signed webhooks; wired into Web Settings & single-channel test |

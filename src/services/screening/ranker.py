@@ -802,7 +802,10 @@ def _persist_screening_llm_usage(
         provider=provider_name or None,
     )
     if should_persist_usage_telemetry(usage):
-        persist_llm_usage(usage, actual_model, call_type="screening")
+        persist_llm_usage(
+            usage, actual_model, call_type="screening",
+            user_id=__import__("src.saas", fromlist=["current_user_id"]).current_user_id(),
+        )
 
 
 def _extract_completion_text(response: object) -> str:

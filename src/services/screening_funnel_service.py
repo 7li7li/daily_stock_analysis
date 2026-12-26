@@ -164,6 +164,7 @@ def analyze_screening_candidates(
 ) -> Dict[str, Any]:
     """Queue asynchronous AI analysis tasks for top N candidates of a persisted screening run."""
     from src.services.task_queue import DuplicateTaskError, get_task_queue
+    from src.saas import current_user_id, require_active_subscription, saas_enabled
 
     safe_n = max(1, min(int(top_n), 10))
     extracted = extract_screening_candidates(run_id, top_n=safe_n, db_manager=db_manager)
@@ -178,6 +179,9 @@ def analyze_screening_candidates(
             if skill_id != "all"
         ]
     queue = task_queue or get_task_queue()
+    user_id = current_user_id() if saas_enabled() else None
+    if user_id:
+        require_active_subscription(user_id)
 
     submitted: List[Dict[str, Any]] = []
     duplicates: List[Dict[str, Any]] = []
@@ -195,6 +199,7 @@ def analyze_screening_candidates(
                 selection_source="import",
                 skills=list(effective_skills) if effective_skills else None,
                 analysis_target=target if target.asset_type == ParseStatus.INDEX else None,
+                user_id=user_id,
             )
             submitted.append({
                 "code": code,

@@ -9,7 +9,7 @@ import json
 import logging
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 from src.agent.events import (
@@ -110,6 +110,49 @@ class AlertWorker:
         This method is intentionally exception-contained so scheduler background
         threads keep running even when one config or rule is bad.
         """
+        from src.saas import saas_enabled, set_current_user, reset_current_user
+
+        if not saas_enabled():
+            return self._run_once_for_current_user()
+
+        from sqlalchemy import select
+        from src.storage import DatabaseManager, SaaSUser, UserSubscription
+        from src.saas import admin_filter_bypass_context
+
+        stats = self._empty_stats()
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        try:
+            with admin_filter_bypass_context(), DatabaseManager.get_instance().get_session() as session:
+                users = session.execute(
+                    select(SaaSUser.id, SaaSUser.role)
+                    .join(UserSubscription, UserSubscription.user_id == SaaSUser.id)
+                    .where(
+                        SaaSUser.is_active.is_(True),
+                        UserSubscription.status == "active",
+                        UserSubscription.period_start <= now,
+                        UserSubscription.period_end > now,
+                    )
+                    .distinct()
+                    .order_by(SaaSUser.id)
+                ).all()
+        except Exception as exc:
+            logger.warning("[AlertWorker] Failed to list subscribed alert owners: %s", exc)
+            return stats
+
+        for user_id, role in users:
+            token = set_current_user(user_id, is_admin=role == "admin")
+            try:
+                tenant_stats = self._run_once_for_current_user()
+                for key, value in tenant_stats.items():
+                    stats[key] += value
+            except Exception as exc:
+                logger.warning("[AlertWorker] Alert cycle failed for one tenant: %s", exc)
+            finally:
+                reset_current_user(token)
+        return stats
+
+    @staticmethod
+    def _empty_stats() -> Dict[str, int]:
         stats = {
             "loaded": 0,
             "evaluated": 0,
@@ -122,6 +165,10 @@ class AlertWorker:
             "notification_attempts": 0,
             "cooldown_suppressed": 0,
         }
+        return stats
+
+    def _run_once_for_current_user(self) -> Dict[str, int]:
+        stats = self._empty_stats()
 
         try:
             config = self.config_provider()
@@ -245,12 +292,15 @@ class AlertWorker:
             except Exception as exc:
                 logger.warning("[AlertWorker] Skip invalid persisted alert rule %s: %s", getattr(row, "id", "?"), exc)
 
-        for key, rule in self._load_legacy_rules(config):
-            if key in seen_keys:
-                logger.info("[AlertWorker] Skip duplicate legacy alert rule: %s", key)
-                continue
-            runtime_rules.append(RuntimeAlertRule(key=key, rule=rule, source="legacy_env"))
-            seen_keys.add(key)
+        from src.saas import saas_enabled
+
+        if not saas_enabled():
+            for key, rule in self._load_legacy_rules(config):
+                if key in seen_keys:
+                    logger.info("[AlertWorker] Skip duplicate legacy alert rule: %s", key)
+                    continue
+                runtime_rules.append(RuntimeAlertRule(key=key, rule=rule, source="legacy_env"))
+                seen_keys.add(key)
 
         return runtime_rules
 

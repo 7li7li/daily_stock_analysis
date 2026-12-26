@@ -7,14 +7,16 @@ import { UiLanguageToggle } from '../components/i18n/UiLanguageToggle';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import type { ParsedApiError } from '../api/error';
 import { isParsedApiError } from '../api/error';
+import { getParsedApiError } from '../api/error';
+import { authApi } from '../api/auth';
 import { useAuth } from '../hooks';
 import { useUiLanguage } from '../contexts/UiLanguageContext';
 import { SettingsAlert } from '../components/settings';
 import { resolveLoginRedirect } from '../utils/loginRedirect';
 
 const LoginPage: React.FC = () => {
-  const { login, passwordSet, setupState } = useAuth();
-  const { t } = useUiLanguage();
+  const { login, passwordSet, setupState, saasMode } = useAuth();
+  const { t, language } = useUiLanguage();
   const navigate = useNavigate();
 
   // Set page title
@@ -25,6 +27,10 @@ const LoginPage: React.FC = () => {
   const redirect = resolveLoginRedirect(searchParams.get('redirect'));
 
   const [password, setPassword] = useState('');
+  const [email, setEmail] = useState('');
+  const [mode, setMode] = useState<'login' | 'register' | 'forgot' | 'verify' | 'reset'>(searchParamsMode());
+  const [notice, setNotice] = useState('');
+  const [resetToken] = useState(new URLSearchParams(window.location.search).get('token') ?? '');
   const [passwordConfirm, setPasswordConfirm] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | ParsedApiError | null>(null);
@@ -38,7 +44,7 @@ const LoginPage: React.FC = () => {
     };
   }, []);
 
-  const isFirstTime = setupState === 'no_password' || !passwordSet;
+  const isFirstTime = !saasMode && (setupState === 'no_password' || !passwordSet);
 
   // 3D Tilt effect values
   const mouseX = useMotionValue(0);
@@ -63,6 +69,49 @@ const LoginPage: React.FC = () => {
     e.preventDefault();
     if (isSubmitting || submittingRef.current) return;
     setError(null);
+    setNotice('');
+    if (saasMode && mode === 'register') {
+      try {
+        await authApi.register(email, password);
+        setNotice(language === 'en' ? 'Check your email for the verification link.' : '请查收验证邮件。');
+      } catch (err) {
+        setError(getParsedApiError(err));
+      }
+      return;
+    }
+    if (saasMode && mode === 'forgot') {
+      try {
+        await authApi.requestPasswordReset(email);
+        setNotice(language === 'en' ? 'If an active account exists for that email, a reset link has been sent.' : '如果该邮箱对应有效账户，密码重设链接已发送。');
+      } catch (err) {
+        setError(getParsedApiError(err));
+      }
+      return;
+    }
+    if (saasMode && mode === 'reset') {
+      if (password !== passwordConfirm) {
+        setError(t('login.passwordMismatch'));
+        return;
+      }
+      try {
+        await authApi.resetPassword(resetToken, password);
+        setNotice(language === 'en' ? 'Password updated. You can now sign in.' : '密码已更新，现在可以登录。');
+        setMode('login');
+      } catch (err) {
+        setError(getParsedApiError(err));
+      }
+      return;
+    }
+    if (saasMode && mode === 'verify') {
+      try {
+        await authApi.verifyEmail(resetToken);
+        setNotice(language === 'en' ? 'Email verified. You can sign in now.' : '邮箱已验证，现在可以登录。');
+        setMode('login');
+      } catch (err) {
+        setError(getParsedApiError(err));
+      }
+      return;
+    }
     if (isFirstTime && password !== passwordConfirm) {
       setError(t('login.passwordMismatch'));
       return;
@@ -70,7 +119,7 @@ const LoginPage: React.FC = () => {
     submittingRef.current = true;
     setIsSubmitting(true);
     try {
-      const result = await login(password, isFirstTime ? passwordConfirm : undefined);
+      const result = await login(password, isFirstTime ? passwordConfirm : undefined, saasMode ? email : undefined);
       if (!mountedRef.current) return;
       if (result.success) {
         navigate(redirect, { replace: true });
@@ -84,6 +133,13 @@ const LoginPage: React.FC = () => {
       }
     }
   };
+
+  function searchParamsMode(): 'login' | 'register' | 'forgot' | 'verify' | 'reset' {
+    const pathname = window.location.pathname;
+    if (pathname === '/verify-email') return 'verify';
+    if (pathname === '/reset-password') return 'reset';
+    return 'login';
+  }
 
   return (
     <div className="relative flex min-h-screen flex-col justify-center overflow-hidden bg-[var(--login-bg-main)] py-12 font-sans selection:bg-[var(--login-accent-soft)] sm:px-6 lg:px-8 [perspective:1500px]">
@@ -193,22 +249,35 @@ const LoginPage: React.FC = () => {
 
             <form onSubmit={handleSubmit} className="space-y-6">
               <div className="space-y-4">
-                <Input
+                {saasMode && mode !== 'verify' && mode !== 'reset' && mode !== 'forgot' && (
+                  <Input
+                    id="email"
+                    type="email"
+                    appearance="login"
+                    label={language === 'en' ? 'Email' : '邮箱'}
+                    placeholder="you@example.com"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    disabled={isSubmitting}
+                    autoComplete="email"
+                  />
+                )}
+                {saasMode && mode === 'verify' ? null : <Input
                   id="password"
                   type="password"
                   appearance="login"
                   allowTogglePassword
                   iconType="password"
-                  label={isFirstTime ? t('login.adminPassword') : t('login.loginPassword')}
-                  placeholder={isFirstTime ? t('login.setupPasswordPlaceholder') : t('login.loginPasswordPlaceholder')}
+                  label={saasMode && mode === 'register' ? (language === 'en' ? 'Password' : '密码') : isFirstTime ? t('login.adminPassword') : t('login.loginPassword')}
+                  placeholder={saasMode && mode === 'register' ? (language === 'en' ? 'At least 10 characters' : '至少 10 位') : isFirstTime ? t('login.setupPasswordPlaceholder') : t('login.loginPasswordPlaceholder')}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   disabled={isSubmitting}
                   autoFocus
                   autoComplete={isFirstTime ? 'new-password' : 'current-password'}
-                />
+                />}
 
-                {isFirstTime && (
+                {(isFirstTime || (saasMode && mode === 'reset')) && (
                   <Input
                     id="passwordConfirm"
                     type="password"
@@ -225,6 +294,7 @@ const LoginPage: React.FC = () => {
                 )}
               </div>
 
+              {notice ? <p role="status" className="text-sm text-emerald-400">{notice}</p> : null}
               {error && (
                 <motion.div
                   initial={{ opacity: 0, height: 0 }}
@@ -248,18 +318,28 @@ const LoginPage: React.FC = () => {
                 disabled={isSubmitting}
               >
                 <div className="relative z-10 flex items-center justify-center gap-2">
-                  {isSubmitting ? (
+                {isSubmitting ? (
                     <>
                       <Loader2 className="h-4 w-4 animate-spin" />
-                      <span>{isFirstTime ? t('login.setupSubmitting') : t('login.loginSubmitting')}</span>
+                  <span>{isFirstTime ? t('login.setupSubmitting') : t('login.loginSubmitting')}</span>
                     </>
                   ) : (
-                    <span>{isFirstTime ? t('login.setupSubmit') : t('login.loginSubmit')}</span>
+                <span>{language === 'en'
+                  ? mode === 'register' ? 'Create account' : mode === 'forgot' ? 'Send reset link' : mode === 'verify' ? 'Verify email' : mode === 'reset' ? 'Reset password' : isFirstTime ? t('login.setupSubmit') : t('login.loginSubmit')
+                  : mode === 'register' ? '创建账户' : mode === 'forgot' ? '发送重置邮件' : mode === 'verify' ? '验证邮箱' : mode === 'reset' ? '重置密码' : isFirstTime ? t('login.setupSubmit') : t('login.loginSubmit')}</span>
                   )}
                 </div>
                 <div className="absolute inset-0 z-0 bg-gradient-to-r from-transparent via-white/10 to-transparent -translate-x-full group-hover:animate-[shimmer_1.5s_infinite] pointer-events-none" />
               </Button>
             </form>
+            {saasMode && mode !== 'verify' && (
+              <div className="mt-5 flex flex-wrap justify-center gap-4 text-sm text-[var(--login-accent-text)]">
+                {mode !== 'login'
+                  ? <button type="button" onClick={() => setMode('login')}>{language === 'en' ? 'Sign in' : '登录'}</button>
+                  : <button type="button" onClick={() => setMode('register')}>{language === 'en' ? 'Create account' : '注册账户'}</button>}
+                {mode === 'login' ? <button type="button" onClick={() => setMode('forgot')}>{language === 'en' ? 'Forgot password' : '忘记密码'}</button> : null}
+              </div>
+            )}
           </div>
         </motion.div>
 

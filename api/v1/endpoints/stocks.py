@@ -85,6 +85,7 @@ def _validate_stock_code(code: str, *, allow_watchlist_aliases: bool = False) ->
     description="上传截图/图片，通过 Vision LLM 提取股票代码。支持 JPEG、PNG、WebP、GIF，最大 5MB。",
 )
 def extract_from_image(
+    http_request: Request,
     file: Optional[UploadFile] = File(None, description="图片文件（表单字段名 file）"),
     include_raw: bool = Query(False, description="是否在结果中包含原始 LLM 响应"),
 ) -> ExtractFromImageResponse:
@@ -93,6 +94,10 @@ def extract_from_image(
 
     表单字段请使用 file 上传图片。优先级：Gemini / Anthropic / OpenAI（首个可用）。
     """
+    user = getattr(http_request.state, "saas_user", None)
+    from src.saas import saas_enabled
+    if saas_enabled() and user is None:
+        raise api_error(401, "unauthorized", "Login required")
     if not file or not file.filename:
         raise HTTPException(
             status_code=400,
@@ -130,7 +135,12 @@ def extract_from_image(
         )
 
     try:
-        items, raw_text = extract_stock_codes_from_image(data, content_type)
+        if user is not None:
+            from src.saas import require_active_subscription
+            require_active_subscription(user.id)
+        from src.saas import usage_reservation_context
+        with usage_reservation_context(user.id if user is not None else None, "image-extraction"):
+            items, raw_text = extract_stock_codes_from_image(data, content_type)
         extract_items = [
             ExtractItem(code=code, name=name, confidence=conf) for code, name, conf in items
         ]
@@ -280,8 +290,12 @@ async def parse_import(request: Request) -> ExtractFromImageResponse:
     description="返回当前 STOCK_LIST 配置中的所有股票代码。",
 )
 def get_watchlist(
+    request: Request,
     service: SystemConfigService = Depends(get_system_config_service),
 ) -> WatchlistResponse:
+    from src.saas import saas_enabled
+    if saas_enabled() and getattr(request.state, "saas_user", None) is None:
+        raise api_error(401, "unauthorized", "Login required")
     try:
         codes, _ = service.get_watchlist_snapshot()
         return WatchlistResponse(stock_codes=codes, message=f"当前自选 {len(codes)} 只股票")
@@ -309,8 +323,12 @@ def get_watchlist(
 )
 def add_to_watchlist(
     request: WatchlistRequest,
+    http_request: Request,
     service: SystemConfigService = Depends(get_system_config_service),
 ) -> WatchlistResponse:
+    from src.saas import saas_enabled
+    if saas_enabled() and getattr(http_request.state, "saas_user", None) is None:
+        raise api_error(401, "unauthorized", "Login required")
     try:
         code = _validate_stock_code(request.stock_code, allow_watchlist_aliases=True)
         requested_key = watchlist_match_key(code)
@@ -347,8 +365,12 @@ def add_to_watchlist(
 )
 def remove_from_watchlist(
     request: WatchlistRequest,
+    http_request: Request,
     service: SystemConfigService = Depends(get_system_config_service),
 ) -> WatchlistResponse:
+    from src.saas import saas_enabled
+    if saas_enabled() and getattr(http_request.state, "saas_user", None) is None:
+        raise api_error(401, "unauthorized", "Login required")
     try:
         code = _validate_stock_code(request.stock_code, allow_watchlist_aliases=True)
         requested_key = watchlist_match_key(code)

@@ -16,9 +16,11 @@ type AuthContextValue = {
   passwordSet: boolean;
   passwordChangeable: boolean;
   setupState: 'enabled' | 'password_retained' | 'no_password';
+  saasMode?: boolean;
+  user?: { id: string; email: string; role: 'admin' | 'user' } | null;
   isLoading: boolean;
   loadError: ParsedApiError | null;
-  login: (password: string, passwordConfirm?: string) => Promise<{ success: boolean; error?: ParsedApiError }>;
+  login: (password: string, passwordConfirm?: string, email?: string) => Promise<{ success: boolean; error?: ParsedApiError }>;
   changePassword: (
     currentPassword: string,
     newPassword: string,
@@ -54,6 +56,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [passwordSet, setPasswordSet] = useState(false);
   const [passwordChangeable, setPasswordChangeable] = useState(false);
   const [setupState, setSetupState] = useState<'enabled' | 'password_retained' | 'no_password'>('no_password');
+  const [saasMode, setSaasMode] = useState(false);
+  const [user, setUser] = useState<AuthContextValue['user']>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<ParsedApiError | null>(null);
   const mountedRef = useRef(true);
@@ -86,6 +90,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setPasswordSet(status.passwordSet ?? false);
       setPasswordChangeable(status.passwordChangeable ?? false);
       setSetupState(status.setupState);
+      setSaasMode(status.saasMode ?? false);
+      setUser(status.user ?? null);
       if (status.authEnabled && !status.loggedIn) {
         useStockPoolStore.getState().resetDashboardState();
       }
@@ -97,6 +103,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setPasswordSet(false);
       setPasswordChangeable(false);
       setSetupState('no_password');
+      setSaasMode(false);
+      setUser(null);
       useStockPoolStore.getState().resetDashboardState();
     } finally {
       if (isLatestRequest()) {
@@ -112,16 +120,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const login = useCallback(
     async (
       password: string,
-      passwordConfirm?: string
+      passwordConfirm?: string,
+      email?: string,
     ): Promise<{ success: boolean; error?: ParsedApiError }> => {
-      const credentialsKey = JSON.stringify([password, passwordConfirm ?? null]);
+      const credentialsKey = JSON.stringify([password, passwordConfirm ?? null, email ?? null]);
       if (loginPromiseRef.current && loginCredentialsKeyRef.current === credentialsKey) {
         return loginPromiseRef.current;
       }
       const requestId = ++loginRequestIdRef.current;
       const pending = (async () => {
         try {
-          await authApi.login(password, passwordConfirm);
+          if (email === undefined) {
+            await authApi.login(password, passwordConfirm);
+          } else {
+            await authApi.login(password, passwordConfirm, email);
+          }
           if (mountedRef.current) {
             await fetchStatus();
           }
@@ -194,6 +207,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         passwordSet,
         passwordChangeable,
         setupState,
+        saasMode,
+        user,
         isLoading,
         loadError,
         login,

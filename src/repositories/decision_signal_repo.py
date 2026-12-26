@@ -60,7 +60,7 @@ class DecisionSignalRepository:
         self.db = db_manager or DatabaseManager.get_instance()
 
     def create(self, fields: Dict[str, Any]) -> DecisionSignalRecord:
-        fields = self._normalize_datetime_fields(fields)
+        fields = self._with_tenant_owner(self._normalize_datetime_fields(fields))
         with self.db.get_session() as session:
             row = DecisionSignalRecord(**fields)
             session.add(row)
@@ -75,7 +75,7 @@ class DecisionSignalRepository:
         allow_relaxed_horizon_fill: bool = False,
     ) -> DecisionSignalCreateResult:
         self.expire_due_signals()
-        fields = self._normalize_datetime_fields(fields)
+        fields = self._with_tenant_owner(self._normalize_datetime_fields(fields))
         with self.db.get_session() as session:
             existing = self._find_existing_in_session(session=session, fields=fields)
             if existing is not None:
@@ -151,10 +151,16 @@ class DecisionSignalRepository:
 
     def get(self, signal_id: int) -> Optional[DecisionSignalRecord]:
         self.expire_due_signals()
+        from src.saas import current_user_id, saas_enabled
+
+        user_id = current_user_id() if saas_enabled() else None
+        if saas_enabled() and user_id is None:
+            return None
         with self.db.get_session() as session:
-            return session.execute(
-                select(DecisionSignalRecord).where(DecisionSignalRecord.id == signal_id).limit(1)
-            ).scalar_one_or_none()
+            conditions = [DecisionSignalRecord.id == signal_id]
+            if saas_enabled():
+                conditions.append(DecisionSignalRecord.user_id == user_id)
+            return session.execute(select(DecisionSignalRecord).where(*conditions).limit(1)).scalar_one_or_none()
 
     def list(
         self,
@@ -205,6 +211,11 @@ class DecisionSignalRepository:
         offset = (safe_page - 1) * safe_page_size
 
         with self.db.get_session() as session:
+            from src.saas import current_user_id, saas_enabled
+
+            user_id = current_user_id() if saas_enabled() else None
+            if saas_enabled():
+                where_clause = and_(where_clause, DecisionSignalRecord.user_id == user_id)
             total = session.execute(
                 select(func.count(DecisionSignalRecord.id))
                 .select_from(DecisionSignalRecord)
@@ -234,6 +245,13 @@ class DecisionSignalRepository:
         ]
         if market:
             conditions.append(DecisionSignalRecord.market == market)
+        from src.saas import current_user_id, saas_enabled
+
+        owner_id = current_user_id() if saas_enabled() else None
+        if saas_enabled():
+            if owner_id is None:
+                return []
+            conditions.append(DecisionSignalRecord.user_id == owner_id)
         with self.db.get_session() as session:
             rows = session.execute(
                 select(DecisionSignalRecord)
@@ -264,6 +282,13 @@ class DecisionSignalRepository:
         ]
         if exclude_signal_id is not None:
             conditions.append(DecisionSignalRecord.id != exclude_signal_id)
+        from src.saas import current_user_id, saas_enabled
+
+        if saas_enabled():
+            user_id = current_user_id()
+            if user_id is None:
+                return []
+            conditions.append(DecisionSignalRecord.user_id == user_id)
         with self.db.get_session() as session:
             rows = session.execute(
                 select(DecisionSignalRecord)
@@ -280,9 +305,17 @@ class DecisionSignalRepository:
         metadata_json: Optional[str] = None,
         replace_metadata: bool = False,
     ) -> Optional[DecisionSignalRecord]:
+        from src.saas import current_user_id, saas_enabled
+
+        user_id = current_user_id() if saas_enabled() else None
+        if saas_enabled() and user_id is None:
+            return None
         with self.db.get_session() as session:
+            conditions = [DecisionSignalRecord.id == signal_id]
+            if saas_enabled():
+                conditions.append(DecisionSignalRecord.user_id == user_id)
             row = session.execute(
-                select(DecisionSignalRecord).where(DecisionSignalRecord.id == signal_id).limit(1)
+                select(DecisionSignalRecord).where(*conditions).limit(1)
             ).scalar_one_or_none()
             if row is None:
                 return None
@@ -294,15 +327,32 @@ class DecisionSignalRepository:
             session.refresh(row)
             return row
 
+    @staticmethod
+    def _with_tenant_owner(fields: Dict[str, Any]) -> Dict[str, Any]:
+        values = dict(fields)
+        from src.saas import current_user_id, saas_enabled
+
+        if saas_enabled() and current_user_id() is not None:
+            values["user_id"] = current_user_id()
+        return values
+
     def expire_due_signals(self, now: Optional[datetime] = None) -> int:
         now_value = to_utc_naive_datetime(now) if now is not None else utc_naive_now()
+        from src.saas import current_user_id, saas_enabled
+
+        user_id = current_user_id() if saas_enabled() else None
+        if saas_enabled() and user_id is None:
+            return 0
         with self.db.get_session() as session:
+            conditions = [
+                DecisionSignalRecord.status == "active",
+                DecisionSignalRecord.expires_at.is_not(None),
+                DecisionSignalRecord.expires_at <= now_value,
+            ]
+            if user_id:
+                conditions.append(DecisionSignalRecord.user_id == user_id)
             rows = session.execute(
-                select(DecisionSignalRecord).where(
-                    DecisionSignalRecord.status == "active",
-                    DecisionSignalRecord.expires_at.is_not(None),
-                    DecisionSignalRecord.expires_at <= now_value,
-                )
+                select(DecisionSignalRecord).where(*conditions)
             ).scalars().all()
             for row in rows:
                 row.status = "expired"
@@ -378,6 +428,13 @@ class DecisionSignalRepository:
             ]
         else:
             return None
+        from src.saas import current_user_id, saas_enabled
+
+        if saas_enabled():
+            user_id = current_user_id()
+            if user_id is None:
+                return None
+            conditions.append(DecisionSignalRecord.user_id == user_id)
         return session.execute(
             select(DecisionSignalRecord)
             .where(and_(*conditions))
@@ -405,6 +462,8 @@ class DecisionSignalRepository:
             cls._same_profile_condition(fields.get("decision_profile")),
             DecisionSignalRecord.action == fields.get("action"),
         ]
+        if "user_id" in fields:
+            conditions.append(DecisionSignalRecord.user_id == fields.get("user_id"))
         if source_report_id is not None:
             conditions.append(DecisionSignalRecord.source_report_id == source_report_id)
         else:

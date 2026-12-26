@@ -3,7 +3,7 @@ import { Languages } from 'lucide-react';
 import { useUiLanguage } from '../../contexts/UiLanguageContext';
 import { cn } from '../../utils/cn';
 
-type UiLanguageToggleVariant = 'default' | 'nav' | 'rail';
+type UiLanguageToggleVariant = 'default' | 'nav' | 'rail' | 'icon';
 
 interface UiLanguageToggleProps {
   variant?: UiLanguageToggleVariant;
@@ -28,6 +28,7 @@ export const UiLanguageToggle: React.FC<UiLanguageToggleProps> = ({
   const nextLanguage = language === 'zh' ? 'en' : 'zh';
   const isNavVariant = variant === 'nav';
   const isRailVariant = variant === 'rail';
+  const isIconVariant = variant === 'icon';
   const label = language === 'zh' ? t('language.uiLanguage') : t('language.current');
 
   return (
@@ -54,7 +55,7 @@ export const UiLanguageToggle: React.FC<UiLanguageToggleProps> = ({
           <span className={labelClassName}>{language === 'zh' ? t('language.short.zh') : t('language.short.en')}</span>
         ) : isNavVariant ? (
           collapsed ? null : <span className="truncate text-[1.02rem] font-medium">{label}</span>
-        ) : (
+        ) : isIconVariant ? null : (
           <span className="hidden sm:inline">{label}</span>
         )}
       </button>

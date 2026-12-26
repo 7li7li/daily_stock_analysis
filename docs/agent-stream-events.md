@@ -53,7 +53,7 @@ Unknown event types should be ignored or displayed with a generic fallback.
 | `pipeline_timeout` | multi-agent orchestrator | The orchestrator stopped because the stage or pipeline budget expired. | `stage`, `elapsed`, `timeout` |
 | `pipeline_budget_skipped` | multi-agent orchestrator | The orchestrator stopped before starting the next stage because the remaining budget was too low for useful work. | `stage`, `elapsed`, `timeout`, `remaining`, `minimum`, `reason`, `message` |
 | `done` | SSE endpoint | The request completed. | `success`, `content`, `error`, `total_steps`, `session_id` |
-| `error` | SSE endpoint | The request failed before normal completion, including preparation rejection before `accepted`. | `message`, `error_code`, `request_id`, `session_id` |
+| `error` | SSE endpoint | The request failed before normal completion, including preparation rejection before `accepted`. | `message`, `error_code`, `request_id`, `session_id`; preparation errors may include `status_code` |
 
 ## Tool Outcome Status
 
@@ -168,6 +168,14 @@ The non-stream API returns HTTP 409 with an `error`/`message` JSON payload.
 Clients should preserve the draft and request an explicit refresh/retry, not
 automatically resend. A fixed clarification is a normal accepted user turn
 followed by `done` (`total_steps=0`), without analysis preparation or a model call.
+
+SaaS preparation errors preserve stable application error codes and HTTP status
+in the SSE `error` event. In particular, usage-reservation rejections expose
+`usage_limit_exceeded`, `concurrency_limit_exceeded`, or
+`subscription_inactive`, allowing the Web client to show the subscription reason
+instead of treating the stream as an unacknowledged request. Unexpected
+preparation exceptions keep a generic client message and remain detailed in the
+server log.
 
 Failure, timeout, stop or disconnect after commit does not undo accepted state.
 Terminal writes verify the accepted session/message instance; a late reply cannot

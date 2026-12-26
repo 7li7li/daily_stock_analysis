@@ -112,6 +112,15 @@ class AlertService:
 
     def create_rule(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         fields = self._normalize_rule_payload(payload)
+        from src.saas import current_user_id, saas_enabled
+
+        if saas_enabled():
+            user_id = current_user_id()
+            if user_id is None:
+                raise AlertServiceError("An authenticated account is required")
+            if payload.get("user_id") is not None and payload["user_id"] != user_id:
+                raise AlertServiceError("Alert rule owner cannot be changed")
+            fields["user_id"] = user_id
         return self._serialize_rule(self.repo.create_rule(fields))
 
     def get_rule(self, rule_id: int) -> Dict[str, Any]:
@@ -131,6 +140,15 @@ class AlertService:
         merged = self._serialize_rule_base(row)
         merged.update(payload)
         fields = self._normalize_rule_payload(merged, source=merged.get("source") or "api")
+        from src.saas import current_user_id, saas_enabled
+
+        if saas_enabled():
+            user_id = current_user_id()
+            if user_id is None:
+                raise AlertServiceError("An authenticated account is required")
+            if payload.get("user_id") is not None and payload["user_id"] != user_id:
+                raise AlertServiceError("Alert rule owner cannot be changed")
+            fields["user_id"] = user_id
         updated = self.repo.update_rule(rule_id, fields)
         if updated is None:
             raise AlertNotFoundError(f"Alert rule not found: {rule_id}")
@@ -1185,7 +1203,7 @@ class AlertService:
         return data
 
     def _serialize_rule_base(self, row: AlertRuleRecord) -> Dict[str, Any]:
-        return {
+        values = {
             "id": row.id,
             "name": row.name,
             "target_scope": row.target_scope,
@@ -1200,6 +1218,9 @@ class AlertService:
             "created_at": row.created_at.isoformat() if row.created_at else None,
             "updated_at": row.updated_at.isoformat() if row.updated_at else None,
         }
+        if row.user_id is not None:
+            values["user_id"] = row.user_id
+        return values
 
     def _cooldown_summary_for_rule(self, row: AlertRuleRecord) -> Dict[str, Any]:
         try:

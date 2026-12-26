@@ -224,6 +224,40 @@ describe('App routing behavior', () => {
     expect(setCurrentRoute).toHaveBeenCalledWith('/data');
   });
 
+  it.each(['/settings?category=system', '/settings/', '/data'])('redirects SaaS users away from administrator route %s', async (path) => {
+    vi.mocked(AuthContext.useAuth).mockReturnValue(makeAuthState({
+      authEnabled: true,
+      loggedIn: true,
+      setupState: 'enabled',
+      saasMode: true,
+      user: { id: 'user-1', email: 'user@example.com', role: 'user' },
+    }));
+    window.history.pushState({}, '', path);
+
+    render(<App />);
+
+    expect(await screen.findByTestId('home-page')).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/');
+    expect(screen.queryByTestId('settings-page')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('data-center-page')).not.toBeInTheDocument();
+  });
+
+  it('keeps system settings available to SaaS administrators', async () => {
+    vi.mocked(AuthContext.useAuth).mockReturnValue(makeAuthState({
+      authEnabled: true,
+      loggedIn: true,
+      setupState: 'enabled',
+      saasMode: true,
+      user: { id: 'admin-1', email: 'admin@example.com', role: 'admin' },
+    }));
+    window.history.pushState({}, '', '/settings');
+
+    render(<App />);
+
+    expect(await screen.findByTestId('settings-page')).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/settings');
+  });
+
   it('redirects authenticated login visits back to the home page', async () => {
     vi.mocked(AuthContext.useAuth).mockReturnValue(makeAuthState({
       authEnabled: true,

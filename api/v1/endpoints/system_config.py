@@ -52,15 +52,25 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+def _require_saas_admin(request: Request | None) -> None:
+    from src.saas import saas_enabled
+
+    user = getattr(getattr(request, "state", None), "saas_user", None)
+    if saas_enabled() and (user is None or user.role != "admin"):
+        raise HTTPException(status_code=403, detail={"error": "forbidden", "message": "Administrator role required"})
+
+
 @router.get(
     "/scheduler/status",
     summary="Get runtime scheduler status",
     description="Return status for the in-process Web/API/Desktop scheduler.",
 )
 def get_scheduler_status(
+    request: Request,
     scheduler: RuntimeSchedulerService = Depends(get_runtime_scheduler_service),
 ) -> dict:
     """Return runtime scheduler status."""
+    _require_saas_admin(request)
     return scheduler.status()
 
 
@@ -70,9 +80,11 @@ def get_scheduler_status(
     description="Trigger one isolated analysis run through the current runtime scheduler service.",
 )
 def run_scheduler_now(
+    request: Request,
     scheduler: RuntimeSchedulerService = Depends(get_runtime_scheduler_service),
 ) -> dict:
     """Trigger one runtime scheduled analysis run."""
+    _require_saas_admin(request)
     result = scheduler.run_now()
     if not result.get("accepted", False):
         raise HTTPException(
@@ -163,10 +175,12 @@ def _raise_env_backup_access_error(exc: EnvBackupAccessDenied) -> None:
     ),
 )
 def get_system_config(
+    request: Request = None,
     include_schema: bool = Query(True, description="Whether to include schema metadata"),
     service: SystemConfigService = Depends(get_system_config_service),
 ) -> SystemConfigResponse:
     """Load and return current system configuration."""
+    _require_saas_admin(request)
     try:
         payload = service.get_config(include_schema=include_schema)
         return SystemConfigResponse.model_validate(payload)
@@ -193,9 +207,11 @@ def get_system_config(
     description="Read a side-effect-free setup readiness summary from saved and runtime configuration.",
 )
 def get_setup_status(
+    request: Request = None,
     service: SystemConfigService = Depends(get_system_config_service),
 ) -> SetupStatusResponse:
     """Return first-run setup status without writing config or reloading runtime state."""
+    _require_saas_admin(request)
     try:
         payload = service.get_setup_status()
         return SetupStatusResponse.model_validate(payload)
@@ -224,8 +240,10 @@ def get_setup_status(
     ),
 )
 def get_generation_backend_status(
+    request: Request = None,
     service: SystemConfigService = Depends(get_system_config_service),
 ) -> GenerationBackendStatusResponse:
+    _require_saas_admin(request)
     """Return saved/runtime generation backend status without writing config."""
     try:
         payload = service.get_generation_backend_status()
@@ -254,8 +272,10 @@ def get_generation_backend_status(
 )
 def preview_generation_backend_status(
     request: GenerationBackendStatusPreviewRequest,
+    http_request: Request = None,
     service: SystemConfigService = Depends(get_system_config_service),
 ) -> GenerationBackendStatusResponse:
+    _require_saas_admin(http_request)
     """Return generation backend status for unsaved draft values."""
     try:
         payload = service.preview_generation_backend_status(
@@ -297,8 +317,10 @@ def preview_generation_backend_status(
 )
 def test_generation_backend(
     request: TestGenerationBackendRequest,
+    http_request: Request = None,
     service: SystemConfigService = Depends(get_system_config_service),
 ) -> TestGenerationBackendResponse:
+    _require_saas_admin(http_request)
     """Run a fixed generation backend smoke test."""
     try:
         payload = service.test_generation_backend(
@@ -344,8 +366,10 @@ def test_generation_backend(
     description="Read selected Agent Chat backend configuration and command capability without a model request.",
 )
 def get_agent_backend_status(
+    request: Request = None,
     service: SystemConfigService = Depends(get_system_config_service),
 ) -> AgentBackendStatusResponse:
+    _require_saas_admin(request)
     try:
         return AgentBackendStatusResponse.model_validate(service.get_agent_backend_status())
     except Exception as exc:
@@ -364,8 +388,10 @@ def get_agent_backend_status(
 )
 def preview_agent_backend_status(
     request: AgentBackendStatusPreviewRequest,
+    http_request: Request = None,
     service: SystemConfigService = Depends(get_system_config_service),
 ) -> AgentBackendStatusResponse:
+    _require_saas_admin(http_request)
     try:
         return AgentBackendStatusResponse.model_validate(
             service.preview_agent_backend_status(
@@ -395,9 +421,11 @@ def preview_agent_backend_status(
 )
 def update_system_config(
     request: UpdateSystemConfigRequest,
+    http_request: Request = None,
     service: SystemConfigService = Depends(get_system_config_service),
 ) -> UpdateSystemConfigResponse:
     """Validate and persist system configuration updates."""
+    _require_saas_admin(http_request)
     try:
         payload = service.update(
             config_version=request.config_version,
@@ -448,10 +476,11 @@ def update_system_config(
     description="Return the raw saved .env content for configuration backup.",
 )
 def export_system_config(
-    request: Request,
+    request: Request = None,
     service: SystemConfigService = Depends(get_system_config_service),
 ) -> ExportSystemConfigResponse:
     """Export the active `.env` file for config backup."""
+    _require_saas_admin(request)
     try:
         _allow_env_backup_access(request)
     except EnvBackupAccessDenied as exc:
@@ -500,10 +529,11 @@ def export_system_config(
 )
 def import_system_config(
     request: ImportSystemConfigRequest,
-    request_obj: Request,
+    request_obj: Request = None,
     service: SystemConfigService = Depends(get_system_config_service),
 ) -> UpdateSystemConfigResponse:
     """Import a `.env` backup into the active config."""
+    _require_saas_admin(request_obj)
     try:
         _allow_env_backup_access(request_obj)
     except EnvBackupAccessDenied as exc:
@@ -566,9 +596,11 @@ def import_system_config(
 )
 def validate_system_config(
     request: ValidateSystemConfigRequest,
+    http_request: Request = None,
     service: SystemConfigService = Depends(get_system_config_service),
 ) -> ValidateSystemConfigResponse:
     """Run pre-save validation only."""
+    _require_saas_admin(http_request)
     try:
         payload = service.validate(items=[item.model_dump() for item in request.items])
         return ValidateSystemConfigResponse.model_validate(payload)
@@ -595,9 +627,11 @@ def validate_system_config(
 )
 def test_llm_channel(
     request: TestLLMChannelRequest,
+    http_request: Request = None,
     service: SystemConfigService = Depends(get_system_config_service),
 ) -> TestLLMChannelResponse:
     """Validate and test one channel definition without writing `.env`."""
+    _require_saas_admin(http_request)
     try:
         test_kwargs: dict = {
             "name": request.name,
@@ -646,9 +680,11 @@ def test_llm_channel(
 )
 def test_notification_channel(
     request: TestNotificationChannelRequest,
+    http_request: Request = None,
     service: SystemConfigService = Depends(get_system_config_service),
 ) -> TestNotificationChannelResponse:
     """Validate and test one notification channel without writing `.env`."""
+    _require_saas_admin(http_request)
     try:
         payload = service.test_notification_channel(
             channel=request.channel,
@@ -690,9 +726,11 @@ def test_notification_channel(
 )
 def discover_llm_channel_models(
     request: DiscoverLLMChannelModelsRequest,
+    http_request: Request = None,
     service: SystemConfigService = Depends(get_system_config_service),
 ) -> DiscoverLLMChannelModelsResponse:
     """Discover models for one channel definition without writing `.env`."""
+    _require_saas_admin(http_request)
     try:
         discover_kwargs: dict = {
             "name": request.name,
@@ -737,9 +775,11 @@ def discover_llm_channel_models(
     description="Return categorized field metadata used for dynamic settings form rendering.",
 )
 def get_system_config_schema(
+    request: Request = None,
     service: SystemConfigService = Depends(get_system_config_service),
 ) -> SystemConfigSchemaResponse:
     """Return schema metadata for system configuration fields."""
+    _require_saas_admin(request)
     try:
         payload = service.get_schema()
         return SystemConfigSchemaResponse.model_validate(payload)
@@ -763,11 +803,12 @@ def get_system_config_schema(
     summary="Run offline system diagnostics (doctor)",
     description="Evaluate config, LLM readiness, notification channels, storage writability, and watchlist safely with secrets redacted.",
 )
-def get_system_doctor_report() -> dict:
+def get_system_doctor_report(request: Request = None) -> dict:
     """Run offline read-only system doctor checks."""
     from src.config import get_config
     from src.services.doctor_service import run_doctor_diagnostics
 
+    _require_saas_admin(request)
     try:
         return run_doctor_diagnostics(get_config())
     except Exception as exc:

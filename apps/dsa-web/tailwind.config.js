@@ -73,7 +73,6 @@ export default {
           dim: 'hsl(var(--destructive) / 0.8)',
           glow: 'hsl(var(--destructive) / 0.3)',
         },
-        base: 'hsl(var(--background))',
         elevated: 'hsl(var(--elevated))',
         hover: 'hsl(var(--hover))',
         'secondary-bg': 'hsl(var(--secondary))',
@@ -98,6 +97,7 @@ export default {
         'subtle-hover': 'hsl(var(--border-subtle-raw) / 0.15)',
       },
       backgroundColor: {
+        base: 'hsl(var(--background))',
         subtle: 'hsl(var(--bg-subtle-raw) / 0.05)',
         'subtle-hover': 'hsl(var(--bg-subtle-raw) / 0.1)',
         'subtle-soft': 'hsl(var(--bg-subtle-raw) / 0.03)',

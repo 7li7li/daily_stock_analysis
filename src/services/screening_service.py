@@ -941,24 +941,30 @@ class ScreeningService:
         limit: int = 20,
         strategy: str = "",
         market: str = "",
+        user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         _ensure_screening_enabled(self.config)
         db_manager = self._require_history_database()
-        runs = db_manager.list_screening_runs(
-            limit=limit,
-            strategy=_env_text(strategy) or None,
-            market=_env_text(market) or None,
-        )
+        from src.saas import reset_current_user, set_current_user
+        token = set_current_user(user_id)
+        try:
+            runs = db_manager.list_screening_runs(
+                limit=limit,
+                strategy=_env_text(strategy) or None,
+                market=_env_text(market) or None,
+            )
+        finally:
+            reset_current_user(token)
         return {
             "enabled": True,
             "runs": runs,
             "run_count": len(runs),
         }
 
-    def history_detail(self, run_id: str) -> Dict[str, Any]:
+    def history_detail(self, run_id: str, user_id: Optional[str] = None) -> Dict[str, Any]:
         _ensure_screening_enabled(self.config)
         db_manager = self._require_history_database()
-        run = db_manager.get_screening_run(run_id)
+        run = db_manager.get_screening_run(run_id, user_id=user_id)
         if run is None:
             raise HTTPException(
                 status_code=404,
@@ -969,10 +975,15 @@ class ScreeningService:
             )
         return {"enabled": True, **run}
 
-    def source_history(self, *, limit: int = 100) -> Dict[str, Any]:
+    def source_history(self, *, limit: int = 100, user_id: Optional[str] = None) -> Dict[str, Any]:
         _ensure_screening_enabled(self.config)
         db_manager = self._require_history_database()
-        runs = db_manager.list_screening_runs(limit=limit)
+        from src.saas import reset_current_user, set_current_user
+        token = set_current_user(user_id)
+        try:
+            runs = db_manager.list_screening_runs(limit=limit)
+        finally:
+            reset_current_user(token)
         return _summarize_screening_source_history(runs)
 
     def _require_history_database(self) -> DatabaseManager:

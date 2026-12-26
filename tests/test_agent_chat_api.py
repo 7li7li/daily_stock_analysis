@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from api.app import create_app
@@ -647,6 +648,49 @@ def test_stream_preparation_failure_emits_no_accepted_and_never_starts_backend(f
     assert [event["type"] for event in events] == ["error"]
     assert events[0]["error_code"] == "request_not_accepted"
     executor.execute_turn.assert_not_called()
+
+
+def test_stream_preserves_quota_error_code_and_status_before_acceptance() -> None:
+    async def exercise() -> list[dict]:
+        with patch("api.v1.endpoints.agent.get_config", return_value=_litellm_config()), \
+             patch("api.v1.endpoints.agent.saas_enabled", return_value=True), \
+             patch("src.saas.usage_reservation_context", side_effect=HTTPException(
+                 status_code=429,
+                 detail={"error": "usage_limit_exceeded", "message": "Monthly model usage limit reached"},
+             )):
+            response = await agent_endpoint.agent_chat_stream(
+                agent_endpoint.ChatRequest(message="question", session_id="failed-session"),
+                http_request=SimpleNamespace(state=SimpleNamespace(saas_user=SimpleNamespace(id="user-1"))),
+                session_service=AgentChatSessionService(),
+            )
+            return [
+                json.loads(chunk.removeprefix("data: ").strip())
+                async for chunk in response.body_iterator
+            ]
+
+    events = asyncio.run(exercise())
+    assert [event["type"] for event in events] == ["error"]
+    assert events[0]["error_code"] == "usage_limit_exceeded"
+    assert events[0]["status_code"] == 429
+    assert events[0]["message"] == "Monthly model usage limit reached"
+
+
+def test_stream_preparation_failure_does_not_disclose_exception_text() -> None:
+    executor = _executor()
+    executor.prepare_turn.side_effect = RuntimeError("private provider details")
+
+    async def exercise() -> dict:
+        with patch("api.v1.endpoints.agent.asyncio.to_thread", side_effect=_immediate_to_thread), \
+             patch("api.v1.endpoints.agent.get_config", return_value=_litellm_config()), \
+             patch("api.v1.endpoints.agent._build_executor", return_value=executor):
+            response = await agent_endpoint.agent_chat_stream(
+                agent_endpoint.ChatRequest(message="question", session_id="failed-session"),
+                session_service=AgentChatSessionService(),
+            )
+            return json.loads((await anext(response.body_iterator)).removeprefix("data: ").strip())
+
+    event = asyncio.run(exercise())
+    assert event["message"] == "Agent request was not accepted"
 
 
 def test_server_selects_actual_backend_for_stream() -> None:

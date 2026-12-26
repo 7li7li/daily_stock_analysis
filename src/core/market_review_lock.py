@@ -19,7 +19,7 @@ except ImportError:  # pragma: no cover - Windows fallback
 
 
 _market_review_lock = threading.Lock()
-_market_review_running = False
+_market_review_running_paths: set[str] = set()
 _MARKET_REVIEW_LOCK_STALE_TTL_SECONDS = 24 * 60 * 60
 logger = logging.getLogger(__name__)
 
@@ -151,11 +151,11 @@ def try_acquire_market_review_lock(
     overlapping, and also dedupes same-host processes that share the data path.
     It does not provide cross-host/container dedupe for multi-instance deploys.
     """
-    global _market_review_running
     lock_path = market_review_lock_path(config)
+    lock_key = str(lock_path.resolve())
 
     with _market_review_lock:
-        if _market_review_running:
+        if lock_key in _market_review_running_paths:
             return None
 
         lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -197,7 +197,7 @@ def try_acquire_market_review_lock(
             uses_flock = False
 
         _write_market_review_lock_metadata(handle)
-        _market_review_running = True
+        _market_review_running_paths.add(lock_key)
         return MarketReviewExecutionLock(
             handle=handle,
             path=lock_path,
@@ -211,9 +211,8 @@ def release_market_review_lock(
     if lock_token is None:
         return
 
-    global _market_review_running
     with _market_review_lock:
-        _market_review_running = False
+        _market_review_running_paths.discard(str(lock_token.path.resolve()))
 
     try:
         if lock_token.uses_flock and fcntl is not None:

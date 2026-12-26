@@ -10,6 +10,8 @@ vi.mock('../../../contexts/AuthContext', () => ({
   useAuth: () => ({
     authEnabled: true,
     logout: mockLogout,
+    saasMode: true,
+    user: { id: 'test-user', email: 'user@example.com', role: 'user' },
   }),
 }));
 
@@ -71,6 +73,27 @@ describe('Shell', () => {
     );
 
     expect(screen.queryByRole('button', { name: '桌面端更新' })).not.toBeInTheDocument();
+  });
+
+  it('shows icon-only utility controls and logout confirmation', async () => {
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <ThemeProvider>
+          <Shell><div>page content</div></Shell>
+        </ThemeProvider>
+      </MemoryRouter>,
+    );
+
+    const themeButton = screen.getByRole('button', { name: '切换主题' });
+    const languageButton = screen.getByRole('button', { name: '切换界面语言' });
+    expect(themeButton).not.toHaveTextContent('主题');
+    expect(languageButton).not.toHaveTextContent('语言');
+    expect(screen.queryByRole('button', { name: /快捷跳转|Quick jump/i })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '退出' }));
+    expect(await screen.findByRole('heading', { name: '退出登录' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '确认退出' }));
+    expect(mockLogout).toHaveBeenCalled();
   });
 
   it('shows the desktop update entry in Electron runtime', async () => {

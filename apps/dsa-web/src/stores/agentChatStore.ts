@@ -34,6 +34,7 @@ export interface ProgressStep {
   meta?: Record<string, unknown>;
   backend?: string;
   error_code?: string;
+  status_code?: number;
   request_id?: string;
   session_id?: string;
 }
@@ -74,6 +75,7 @@ type StreamFailureEvent = {
   message?: unknown;
   backend?: string;
   error_code?: string;
+  status_code?: number;
 };
 
 function getFirstMeaningfulStreamError(...candidates: Array<unknown>): unknown {
@@ -117,7 +119,47 @@ function getStreamFailureError(
         : (language === 'en' ? fallbackMessage.en : fallbackMessage.zh),
       language,
     );
-    return event.error_code ? { ...parsed, code: event.error_code } : parsed;
+    if (event.error_code === 'usage_limit_exceeded') {
+      return {
+        ...parsed,
+        title: language === 'en' ? 'Monthly model usage limit reached' : '本月模型用量已达套餐上限',
+        message: language === 'en'
+          ? 'Your subscription has no remaining model usage for this period.'
+          : '当前订阅周期的模型用量已耗尽，请查看账户用量或联系管理员调整订阅。',
+        rawMessage: parsed.rawMessage,
+        code: event.error_code,
+        status: event.status_code,
+      };
+    }
+    if (event.error_code === 'concurrency_limit_exceeded') {
+      return {
+        ...parsed,
+        title: language === 'en' ? 'Active task limit reached' : '当前任务数已达套餐上限',
+        message: language === 'en'
+          ? 'Your plan does not allow another active task right now.'
+          : '套餐允许的并发任务数已满，请等当前任务结束后重试。',
+        rawMessage: parsed.rawMessage,
+        code: event.error_code,
+        status: event.status_code,
+      };
+    }
+    if (event.error_code === 'subscription_inactive') {
+      return {
+        ...parsed,
+        title: language === 'en' ? 'Active subscription required' : '需要有效订阅',
+        message: language === 'en'
+          ? 'An active subscription is required to use Agent Chat.'
+          : '当前账户没有有效订阅，请查看账户订阅状态或联系管理员。',
+        rawMessage: parsed.rawMessage,
+        code: event.error_code,
+        status: event.status_code,
+      };
+    }
+    return {
+      ...parsed,
+      ...(event.error_code ? { code: event.error_code } : {}),
+      ...(event.status_code ? { status: event.status_code } : {}),
+    };
   });
 }
 
@@ -346,11 +388,12 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
     const isCurrentlyEnglish = () => resolveActiveUiLanguage() === 'en';
     const startIsEnglish = isCurrentlyEnglish();
     const streamSessionId = payload.session_id || storeSessionId;
+    let effectiveSessionId = streamSessionId;
     const ownsStream = () => {
       const state = get();
       return state.abortController === ac
         && state.activeRequestId === requestId
-        && state.sessionId === streamSessionId && state.sessionEpoch === sessionEpoch;
+        && state.sessionId === effectiveSessionId && state.sessionEpoch === sessionEpoch;
     };
     const skillNames = meta?.skillNames?.length
       ? meta.skillNames
@@ -402,10 +445,7 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
         if (!line.startsWith('data: ') || !ownsStream() || ac.signal.aborted) return;
 
         const event = JSON.parse(line.slice(6)) as ProgressStep;
-        if (event.type !== 'accepted' && (
-          (event.request_id !== undefined && event.request_id !== requestId)
-          || (event.session_id !== undefined && event.session_id !== streamSessionId)
-        )) return;
+        if (event.request_id !== undefined && event.request_id !== requestId) return;
         if (event.type === 'accepted') {
           if (acceptedEvent) {
             throw protocolError('Agent stream emitted accepted more than once.');
@@ -413,7 +453,8 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
           if (
             event.backend !== 'litellm'
             || event.request_id !== requestId
-            || event.session_id !== streamSessionId
+            || typeof event.session_id !== 'string'
+            || !event.session_id.trim()
           ) {
             throw protocolError('Agent stream emitted an invalid accepted event.');
           }
@@ -425,15 +466,17 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
             return;
           }
           acceptedEvent = event as StreamAcceptedEvent;
+          effectiveSessionId = acceptedEvent.session_id;
           finalBackend = acceptedEvent.backend;
           set((s) => ({
             ...statePatch,
+            sessionId: effectiveSessionId,
             messages: [...s.messages, { ...userMessage, backend: acceptedEvent!.backend }],
-            sessions: s.sessions.some((x) => x.session_id === streamSessionId)
+            sessions: s.sessions.some((x) => x.session_id === effectiveSessionId)
               ? s.sessions
               : [
                   {
-                    session_id: streamSessionId,
+                    session_id: effectiveSessionId,
                     title: payload.message.slice(0, 60),
                     message_count: 1,
                     created_at: new Date().toISOString(),
@@ -442,9 +485,11 @@ export const useAgentChatStore = create<AgentChatState & AgentChatActions>((set,
                   ...s.sessions,
                 ],
           }));
+          localStorage.setItem(STORAGE_KEY_SESSION, effectiveSessionId);
           meta?.onAccepted?.(acceptedEvent);
           return;
         }
+        if (event.type !== 'error' && event.session_id !== undefined && event.session_id !== effectiveSessionId) return;
         if (event.type === 'error') {
           const failureEvent = event as unknown as StreamFailureEvent;
           throw getStreamFailureError(

@@ -342,6 +342,8 @@ class _UsageRecordingContext:
 
     call_type: str
     stock_code: Optional[str] = None
+    user_id: Optional[str] = None
+    reservation_id: Optional[str] = None
     persisted_count: int = 0
 
     def record(self, usage: Optional[Dict[str, Any]], model: Optional[str]) -> None:
@@ -351,7 +353,11 @@ class _UsageRecordingContext:
                 model or "unknown",
                 call_type=self.call_type,
                 stock_code=self.stock_code,
+                user_id=self.user_id,
             )
+            if self.reservation_id:
+                from src.saas import consume_usage
+                consume_usage(self.reservation_id, int((usage or {}).get("total_tokens") or 0))
             self.persisted_count += 1
 
 
@@ -367,7 +373,14 @@ def _usage_recording_scope(
     *,
     stock_code: Optional[str] = None,
 ) -> Iterator[_UsageRecordingContext]:
-    ctx = _UsageRecordingContext(call_type=call_type, stock_code=stock_code)
+    from src.saas import current_usage_reservation, current_user_id
+
+    ctx = _UsageRecordingContext(
+        call_type=call_type,
+        stock_code=stock_code,
+        user_id=current_user_id(),
+        reservation_id=current_usage_reservation(),
+    )
     token = _ACTIVE_USAGE_RECORDER.set(ctx)
     try:
         yield ctx

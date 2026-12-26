@@ -36,6 +36,7 @@ import { formatWebBuildTime, WEB_BUILD_INFO } from '../utils/constants';
 import { parseStockListValue } from '../utils/stockList';
 import { getCategoryDescription, getCategoryTitle, getFieldDescriptionZh, getFieldTitleZh, localizeSetupStatus } from '../utils/systemConfigI18n';
 import { getSettingsHelpContent } from '../locales/settingsHelp';
+import SaasNotificationConfigCard from '../components/settings/SaasNotificationConfigCard';
 import type {
   ConfigValidationIssue,
   SchedulerStatusResponse,
@@ -792,7 +793,7 @@ const SchedulerSettingsCard: React.FC<SchedulerSettingsCardProps> = ({
 };
 
 const SettingsPage: React.FC = () => {
-  const { authEnabled, passwordChangeable } = useAuth();
+  const { authEnabled, passwordChangeable, saasMode } = useAuth();
   const location = useLocation();
   const { language: uiLanguage, t } = useUiLanguage();
   const [envBackupActionError, setEnvBackupActionError] = useState<ParsedApiError | null>(null);
@@ -1986,6 +1987,9 @@ const SettingsPage: React.FC = () => {
             ) : null}
             {!trimmedSearchQuery && activeCategory === 'system' && passwordChangeable ? (
               <ChangePasswordCard />
+            ) : null}
+            {!trimmedSearchQuery && activeCategory === 'notification' && saasMode ? (
+              <SaasNotificationConfigCard />
             ) : null}
             {!trimmedSearchQuery && activeCategory === 'notification' ? (
               <SettingsPanelErrorBoundary

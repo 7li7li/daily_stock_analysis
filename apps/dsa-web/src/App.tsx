@@ -30,11 +30,14 @@ const AlertsPage = lazy(() => import('./pages/AlertsPage'));
 const TokenUsagePage = lazy(() => import('./pages/TokenUsagePage'));
 const StockScreeningPage = lazy(() => import('./pages/StockScreeningPage'));
 const DataCenterPage = lazy(() => import('./pages/DataCenterPage'));
+const AccountPage = lazy(() => import('./pages/AccountPage'));
+const AdminUsersPage = lazy(() => import('./pages/AdminUsersPage'));
 
 const AppContent: React.FC = () => {
   const location = useLocation();
-  const { authEnabled, loggedIn, isLoading, loadError, refreshStatus } = useAuth();
+  const { authEnabled, loggedIn, isLoading, loadError, refreshStatus, saasMode, user } = useAuth();
   const { t } = useUiLanguage();
+  const isSaasUser = saasMode && user?.role !== 'admin';
 
   useEffect(() => {
     useAgentChatStore.getState().setCurrentRoute(location.pathname);
@@ -61,6 +64,10 @@ const AppContent: React.FC = () => {
     );
   }
 
+  if (saasMode && (location.pathname === '/verify-email' || location.pathname === '/reset-password')) {
+    return <StandaloneRouteBoundary><LoginPage /></StandaloneRouteBoundary>;
+  }
+
   if (authEnabled && !loggedIn) {
     if (location.pathname === '/login') {
       return (
@@ -73,11 +80,23 @@ const AppContent: React.FC = () => {
     return <Navigate to={`/login?redirect=${redirect}`} replace />;
   }
 
+  if (saasMode && loggedIn && (location.pathname === '/verify-email' || location.pathname === '/reset-password')) {
+    return <Navigate to="/" replace />;
+  }
+
   if (location.pathname === '/login') {
     // Auth refresh may render this boundary before LoginPage's submit resolves.
     // Both paths must choose the same validated destination.
     const redirect = resolveLoginRedirect(new URLSearchParams(location.search).get('redirect'));
     return <Navigate to={redirect} replace />;
+  }
+
+  if (isSaasUser && /^\/(settings|data)\/?$/.test(location.pathname)) {
+    return <Navigate to="/" replace />;
+  }
+
+  if (location.pathname === '/admin/users' && (!saasMode || user?.role !== 'admin')) {
+    return <Navigate to="/" replace />;
   }
 
   return (
@@ -88,6 +107,9 @@ const AppContent: React.FC = () => {
 };
 
 const routeChildren = [
+  { path: '/login', element: <LoginPage /> },
+  { path: '/verify-email', element: <LoginPage /> },
+  { path: '/reset-password', element: <LoginPage /> },
   { path: '/', element: <HomePage /> },
   { path: '/chat', element: <ChatPage /> },
   { path: '/portfolio', element: <PortfolioPage /> },
@@ -98,6 +120,8 @@ const routeChildren = [
   { path: '/alerts', element: <AlertsPage /> },
   { path: '/usage', element: <TokenUsagePage /> },
   { path: '/settings', element: <SettingsPage /> },
+  { path: '/account', element: <AccountPage /> },
+  { path: '/admin/users', element: <AdminUsersPage /> },
   { path: '*', element: <NotFoundPage /> },
 ];
 

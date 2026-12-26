@@ -20,6 +20,7 @@ from src.services.system_config_service import ConfigConflictError, SystemConfig
 from src.services.task_queue import TaskStatus as QueueTaskStatus
 from src.services.task_queue import get_task_queue
 from src.storage import DatabaseManager
+from src.saas import saas_enabled
 from src.utils.sanitize import sanitize_diagnostic_text
 
 router = APIRouter()
@@ -240,6 +241,15 @@ def screening_start_screen_task(
 
     task_id = uuid.uuid4().hex
     task_queue = get_task_queue()
+    user = getattr(getattr(http_request, "state", None), "saas_user", None)
+    user_id = user.id if user is not None else None
+    if saas_enabled() and user is None:
+        raise api_error(401, "unauthorized", "Login required")
+    reservation_id = None
+    if user_id:
+        from src.saas import require_active_subscription, reserve_usage
+        require_active_subscription(user_id)
+        reservation_id = reserve_usage(user_id, task_id)
 
     def run_screen() -> Dict[str, Any]:
         task_queue.update_task_progress(
@@ -265,15 +275,23 @@ def screening_start_screen_task(
         )
         return result
 
-    task = task_queue.submit_background_task(
-        run_screen,
-        stock_code="screening_screen",
-        stock_name=f"{request.strategy} / {request.market}",
-        report_type="screening_screen",
-        message="选股任务已提交",
-        task_id=task_id,
-        trace_id=task_id,
-    )
+    try:
+        task = task_queue.submit_background_task(
+            run_screen,
+            stock_code="screening_screen",
+            stock_name=f"{request.strategy} / {request.market}",
+            report_type="screening_screen",
+            message="选股任务已提交",
+            task_id=task_id,
+            trace_id=task_id,
+            user_id=user_id,
+            usage_reservation_id=reservation_id,
+        )
+    except Exception:
+        if reservation_id:
+            from src.saas import release_usage
+            release_usage(reservation_id)
+        raise
     return ScreeningScreenAccepted(
         task_id=task.task_id,
         trace_id=task.trace_id or task.task_id,
@@ -286,8 +304,14 @@ def screening_start_screen_task(
 
 
 @router.get("/screen/tasks/{task_id}", response_model=ScreeningScreenTaskStatus)
-def screening_screen_task_status(task_id: str) -> ScreeningScreenTaskStatus:
-    task = get_task_queue().get_task(task_id)
+def screening_screen_task_status(task_id: str, http_request: Request = None) -> ScreeningScreenTaskStatus:
+    user = getattr(getattr(http_request, "state", None), "saas_user", None)
+    task_queue = get_task_queue()
+    task = (
+        task_queue.get_task_for_user(task_id, user.id)
+        if saas_enabled() and user is not None
+        else task_queue.get_task(task_id)
+    )
     if task is None or task.report_type != "screening_screen":
         raise _screening_task_not_found(task_id)
 
@@ -306,49 +330,70 @@ def screening_screen_task_status(task_id: str) -> ScreeningScreenTaskStatus:
 @router.post("/screen")
 def screening_screen(
     request: ScreeningScreenRequest,
-    http_request: Request,
+    http_request: Request = None,
     config: Config = Depends(get_config_dep),
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> Dict[str, Any]:
-    return _service(config, db_manager).screen(
-        strategy=request.strategy,
-        market=request.market,
-        max_results=request.max_results,
-        selection_seed=request.variant_seed,
-    )
+    user = getattr(getattr(http_request, "state", None), "saas_user", None)
+    if saas_enabled() and user is None:
+        raise api_error(401, "unauthorized", "Login required")
+    from src.saas import require_active_subscription, usage_reservation_context
+    user_id = user.id if user is not None else None
+    if user_id:
+        require_active_subscription(user_id)
+    with usage_reservation_context(user_id, str(uuid.uuid4())):
+        return _service(config, db_manager).screen(
+            strategy=request.strategy,
+            market=request.market,
+            max_results=request.max_results,
+            selection_seed=request.variant_seed,
+        )
 
 
 @router.get("/history")
 def screening_history(
+    http_request: Request = None,
     limit: int = Query(20, ge=1, le=100),
     strategy: str = Query("", max_length=64),
     market: str = Query("", max_length=16),
     config: Config = Depends(get_config_dep),
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> Dict[str, Any]:
+    user = getattr(getattr(http_request, "state", None), "saas_user", None)
+    if saas_enabled() and user is None:
+        raise api_error(401, "unauthorized", "Login required")
     return _service(config, db_manager).history(
         limit=limit,
         strategy=strategy,
         market=market,
+        user_id=user.id if user is not None else None,
     )
 
 
 @router.get("/history/{run_id}")
 def screening_history_detail(
     run_id: str,
+    http_request: Request = None,
     config: Config = Depends(get_config_dep),
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> Dict[str, Any]:
-    return _service(config, db_manager).history_detail(run_id)
+    user = getattr(getattr(http_request, "state", None), "saas_user", None)
+    if saas_enabled() and user is None:
+        raise api_error(401, "unauthorized", "Login required")
+    return _service(config, db_manager).history_detail(run_id, user_id=user.id if user is not None else None)
 
 
 @router.get("/source-history")
 def screening_source_history(
+    http_request: Request = None,
     limit: int = Query(100, ge=1, le=100),
     config: Config = Depends(get_config_dep),
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> Dict[str, Any]:
-    return _service(config, db_manager).source_history(limit=limit)
+    user = getattr(getattr(http_request, "state", None), "saas_user", None)
+    if saas_enabled() and user is None:
+        raise api_error(401, "unauthorized", "Login required")
+    return _service(config, db_manager).source_history(limit=limit, user_id=user.id if user is not None else None)
 
 
 class ScreeningPromoteRequest(BaseModel):
@@ -363,6 +408,7 @@ class ScreeningAnalyzeTopRequest(BaseModel):
 @router.post("/runs/{run_id}/promote-watchlist")
 def promote_screening_run_to_watchlist(
     run_id: str,
+    http_request: Request = None,
     request: Optional[ScreeningPromoteRequest] = None,
     config: Config = Depends(get_config_dep),
     db_manager: DatabaseManager = Depends(get_database_manager),
@@ -372,10 +418,22 @@ def promote_screening_run_to_watchlist(
 
     _ensure_screening_enabled(config)
     req = request or ScreeningPromoteRequest()
+    user = getattr(getattr(http_request, "state", None), "saas_user", None)
+    if saas_enabled() and user is None:
+        raise api_error(401, "unauthorized", "Login required")
     try:
-        return promote_screening_to_watchlist(
-            run_id, top_n=req.top_n, db_manager=db_manager, config_service=config_service,
-        )
+        if user is None:
+            return promote_screening_to_watchlist(
+                run_id, top_n=req.top_n, db_manager=db_manager, config_service=config_service,
+            )
+        from src.saas import set_current_user, reset_current_user
+        token = set_current_user(user.id)
+        try:
+            return promote_screening_to_watchlist(
+                run_id, top_n=req.top_n, db_manager=db_manager, config_service=config_service,
+            )
+        finally:
+            reset_current_user(token)
     except HTTPException:
         raise
     except LookupError as exc:
@@ -392,6 +450,7 @@ def promote_screening_run_to_watchlist(
 @router.post("/runs/{run_id}/analyze-top")
 def analyze_screening_run_top(
     run_id: str,
+    http_request: Request,
     request: Optional[ScreeningAnalyzeTopRequest] = None,
     config: Config = Depends(get_config_dep),
     db_manager: DatabaseManager = Depends(get_database_manager),
@@ -400,13 +459,30 @@ def analyze_screening_run_top(
 
     _ensure_screening_enabled(config)
     req = request or ScreeningAnalyzeTopRequest()
+    user = getattr(http_request.state, "saas_user", None)
+    if saas_enabled() and user is None:
+        raise api_error(401, "unauthorized", "Login required")
     try:
-        return analyze_screening_candidates(
-            run_id,
-            top_n=req.top_n,
-            report_type=req.report_type,
-            db_manager=db_manager,
-        )
+        if user is None:
+            return analyze_screening_candidates(
+                run_id,
+                top_n=req.top_n,
+                report_type=req.report_type,
+                db_manager=db_manager,
+            )
+        from src.saas import set_current_user, reset_current_user
+        from src.saas import require_active_subscription
+        require_active_subscription(user.id)
+        token = set_current_user(user.id)
+        try:
+            return analyze_screening_candidates(
+                run_id,
+                top_n=req.top_n,
+                report_type=req.report_type,
+                db_manager=db_manager,
+            )
+        finally:
+            reset_current_user(token)
     except HTTPException:
         raise
     except LookupError as exc:

@@ -52,6 +52,13 @@ class DecisionSignalOutcomeRepository:
         safe_limit = max(1, min(int(limit), 500))
         safe_offset = max(0, int(offset))
         conditions = []
+        from src.saas import current_user_id, saas_enabled
+
+        user_id = current_user_id() if saas_enabled() else None
+        if saas_enabled():
+            if user_id is None:
+                return []
+            conditions.append(DecisionSignalRecord.user_id == user_id)
         if signal_id is not None:
             conditions.append(DecisionSignalRecord.id == signal_id)
         if stock_codes:
@@ -85,13 +92,21 @@ class DecisionSignalOutcomeRepository:
     ) -> List[DecisionSignalOutcomeRecord]:
         if not signal_ids:
             return []
+        from src.saas import current_user_id, saas_enabled
+
+        user_id = current_user_id() if saas_enabled() else None
         with self.db.get_session() as session:
+            conditions = [
+                DecisionSignalOutcomeRecord.signal_id.in_(signal_ids),
+                DecisionSignalOutcomeRecord.engine_version == engine_version,
+            ]
+            if saas_enabled():
+                if user_id is None:
+                    return []
+                conditions.append(DecisionSignalOutcomeRecord.user_id == user_id)
             rows = session.execute(
                 select(DecisionSignalOutcomeRecord)
-                .where(
-                    DecisionSignalOutcomeRecord.signal_id.in_(signal_ids),
-                    DecisionSignalOutcomeRecord.engine_version == engine_version,
-                )
+                .where(*conditions)
             ).scalars().all()
             return list(rows)
 
@@ -105,13 +120,21 @@ class DecisionSignalOutcomeRepository:
         if not unique_ids:
             return {}
         resolved: Dict[int, Optional[date]] = {}
+        from src.saas import current_user_id, saas_enabled
+
+        user_id = current_user_id() if saas_enabled() else None
         with self.db.get_session() as session:
+            conditions = [AnalysisHistory.id.in_(unique_ids)]
+            if saas_enabled():
+                if user_id is None:
+                    return {}
+                conditions.append(AnalysisHistory.user_id == user_id)
             rows = session.execute(
                 select(
                     AnalysisHistory.id,
                     AnalysisHistory.context_snapshot,
                     AnalysisHistory.created_at,
-                ).where(AnalysisHistory.id.in_(unique_ids))
+                ).where(*conditions)
             ).all()
             for report_id, context_snapshot, created_at in rows:
                 analysis_date = BacktestRepository.parse_analysis_date_from_snapshot(
@@ -130,25 +153,43 @@ class DecisionSignalOutcomeRepository:
         engine_version: str,
     ) -> Optional[DecisionSignalOutcomeRecord]:
         with self.db.get_session() as session:
+            from src.saas import current_user_id, saas_enabled
+
+            user_id = current_user_id() if saas_enabled() else None
+            conditions = [
+                DecisionSignalOutcomeRecord.signal_id == signal_id,
+                DecisionSignalOutcomeRecord.horizon == horizon,
+                DecisionSignalOutcomeRecord.engine_version == engine_version,
+            ]
+            if saas_enabled():
+                conditions.append(DecisionSignalOutcomeRecord.user_id == user_id)
             return session.execute(
-                select(DecisionSignalOutcomeRecord)
-                .where(
-                    DecisionSignalOutcomeRecord.signal_id == signal_id,
-                    DecisionSignalOutcomeRecord.horizon == horizon,
-                    DecisionSignalOutcomeRecord.engine_version == engine_version,
-                )
-                .limit(1)
+                select(DecisionSignalOutcomeRecord).where(*conditions).limit(1)
             ).scalar_one_or_none()
 
     def upsert_outcome(self, fields: Dict[str, Any]) -> Tuple[DecisionSignalOutcomeRecord, bool]:
         now = utc_naive_now()
         with self.db.get_session() as session:
+            from src.saas import current_user_id, saas_enabled
+
+            user_id = current_user_id() if saas_enabled() else None
+            signal_conditions = [DecisionSignalRecord.id == fields["signal_id"]]
+            if saas_enabled():
+                signal_conditions.append(DecisionSignalRecord.user_id == user_id)
+            signal = session.execute(
+                select(DecisionSignalRecord).where(*signal_conditions).limit(1)
+            ).scalar_one_or_none()
+            if signal is None:
+                raise ValueError("Decision signal not found")
+            fields = {**fields, "user_id": signal.user_id}
             existing = session.execute(
                 select(DecisionSignalOutcomeRecord)
                 .where(
                     DecisionSignalOutcomeRecord.signal_id == fields["signal_id"],
                     DecisionSignalOutcomeRecord.horizon == fields["horizon"],
                     DecisionSignalOutcomeRecord.engine_version == fields["engine_version"],
+                    *([DecisionSignalOutcomeRecord.user_id == signal.user_id]
+                      if saas_enabled() else []),
                 )
                 .limit(1)
             ).scalar_one_or_none()
@@ -182,6 +223,13 @@ class DecisionSignalOutcomeRepository:
         safe_page = max(1, int(page))
         safe_page_size = max(1, min(int(page_size), 100))
         conditions = []
+        from src.saas import current_user_id, saas_enabled
+
+        user_id = current_user_id() if saas_enabled() else None
+        if saas_enabled():
+            if user_id is None:
+                return []
+            conditions.append(DecisionSignalOutcomeRecord.user_id == user_id)
         if signal_id is not None:
             conditions.append(DecisionSignalOutcomeRecord.signal_id == signal_id)
         if horizon:
@@ -218,6 +266,13 @@ class DecisionSignalOutcomeRepository:
         stock_codes: Optional[List[str]] = None,
     ) -> List[OutcomeStatsRow]:
         conditions = [DecisionSignalOutcomeRecord.engine_version == engine_version]
+        from src.saas import current_user_id, saas_enabled
+
+        user_id = current_user_id() if saas_enabled() else None
+        if saas_enabled():
+            if user_id is None:
+                return []
+            conditions.append(DecisionSignalRecord.user_id == user_id)
         if horizons:
             conditions.append(DecisionSignalOutcomeRecord.horizon.in_(horizons))
         if statuses:
@@ -247,10 +302,14 @@ class DecisionSignalOutcomeRepository:
 
     def get_feedback(self, *, signal_id: int) -> Optional[DecisionSignalFeedbackRecord]:
         with self.db.get_session() as session:
+            from src.saas import current_user_id, saas_enabled
+
+            user_id = current_user_id() if saas_enabled() else None
+            conditions = [DecisionSignalFeedbackRecord.signal_id == signal_id]
+            if saas_enabled():
+                conditions.append(DecisionSignalFeedbackRecord.user_id == user_id)
             return session.execute(
-                select(DecisionSignalFeedbackRecord)
-                .where(DecisionSignalFeedbackRecord.signal_id == signal_id)
-                .limit(1)
+                select(DecisionSignalFeedbackRecord).where(*conditions).limit(1)
             ).scalar_one_or_none()
 
     def list_feedback_reason_codes(self, *, signal_ids: List[int]) -> List[str]:
@@ -264,22 +323,43 @@ class DecisionSignalOutcomeRepository:
         if not signal_ids:
             return []
         with self.db.get_session() as session:
+            from src.saas import current_user_id, saas_enabled
+
+            user_id = current_user_id() if saas_enabled() else None
+            conditions = [
+                DecisionSignalFeedbackRecord.signal_id.in_(signal_ids),
+                DecisionSignalFeedbackRecord.feedback_value == "not_useful",
+                DecisionSignalFeedbackRecord.reason_code.isnot(None),
+            ]
+            if saas_enabled():
+                conditions.append(DecisionSignalFeedbackRecord.user_id == user_id)
             rows = session.execute(
-                select(DecisionSignalFeedbackRecord.reason_code)
-                .where(
-                    DecisionSignalFeedbackRecord.signal_id.in_(signal_ids),
-                    DecisionSignalFeedbackRecord.feedback_value == "not_useful",
-                    DecisionSignalFeedbackRecord.reason_code.isnot(None),
-                )
+                select(DecisionSignalFeedbackRecord.reason_code).where(*conditions)
             ).scalars().all()
             return [str(code) for code in rows if code]
 
     def upsert_feedback(self, fields: Dict[str, Any]) -> DecisionSignalFeedbackRecord:
         now = utc_naive_now()
         with self.db.get_session() as session:
+            from src.saas import current_user_id, saas_enabled
+
+            user_id = current_user_id() if saas_enabled() else None
+            signal_conditions = [DecisionSignalRecord.id == fields["signal_id"]]
+            if saas_enabled():
+                signal_conditions.append(DecisionSignalRecord.user_id == user_id)
+            signal = session.execute(
+                select(DecisionSignalRecord).where(*signal_conditions).limit(1)
+            ).scalar_one_or_none()
+            if signal is None:
+                raise ValueError("Decision signal not found")
+            fields = {**fields, "user_id": signal.user_id}
             existing = session.execute(
                 select(DecisionSignalFeedbackRecord)
-                .where(DecisionSignalFeedbackRecord.signal_id == fields["signal_id"])
+                .where(
+                    DecisionSignalFeedbackRecord.signal_id == fields["signal_id"],
+                    *([DecisionSignalFeedbackRecord.user_id == signal.user_id]
+                      if saas_enabled() else []),
+                )
                 .limit(1)
             ).scalar_one_or_none()
             if existing is None:

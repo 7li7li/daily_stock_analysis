@@ -726,7 +726,10 @@ def _persist_vision_llm_usage(
     )
     usage = filter_prompt_cache_telemetry(usage, config)
     if should_persist_usage_telemetry(usage):
-        persist_llm_usage(usage, actual_model, call_type="vision")
+        persist_llm_usage(
+            usage, actual_model, call_type="vision",
+            user_id=__import__("src.saas", fromlist=["current_user_id"]).current_user_id(),
+        )
 
 
 def extract_stock_codes_from_image(

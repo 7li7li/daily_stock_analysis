@@ -925,9 +925,17 @@ class RuntimeSchedulerService:
         )
 
     def _is_schedule_enabled(self, config: Config) -> bool:
-        return self._force_enabled or bool(getattr(config, "schedule_enabled", False))
+        from src.saas import saas_enabled
+
+        return not saas_enabled() and (
+            self._force_enabled or bool(getattr(config, "schedule_enabled", False))
+        )
 
     def _current_background_tasks(self, config: Config) -> List[Dict[str, Any]]:
+        from src.saas import saas_enabled
+
+        if saas_enabled():
+            return []
         if self._background_tasks_provider is not None:
             return self._background_tasks_provider(config)
         return self._current_agent_event_monitor_background_tasks(config)
@@ -1066,6 +1074,10 @@ class RuntimeSchedulerService:
             self.stop()
 
     def run_now(self) -> Dict[str, Any]:
+        from src.saas import saas_enabled
+
+        if saas_enabled():
+            return {"accepted": False, "running": False, "reason": "scheduled_analysis_unavailable_in_saas_mode"}
         if not self._start_analysis_watchdog():
             return {
                 "accepted": False,

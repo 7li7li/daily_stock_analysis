@@ -48,6 +48,11 @@ def get_data_overview(
     config: Config = Depends(get_config_dep),
 ) -> DataCapabilityOverviewResponse:
     """Return the canonical read-only data overview."""
+    from src.saas import saas_enabled
+
+    user = getattr(getattr(request, "state", None), "saas_user", None)
+    if saas_enabled() and (user is None or user.role != "admin"):
+        raise HTTPException(status_code=403, detail={"error": "forbidden", "message": "Administrator role required"})
     return _overview_response(
         config,
         runtime_scheduler=getattr(request.app.state, "runtime_scheduler_service", None),
@@ -66,6 +71,11 @@ def get_data_capabilities(
     config: Config = Depends(get_config_dep),
 ) -> DataCapabilityOverviewResponse:
     """Return the data overview under the capability-oriented alias."""
+    from src.saas import saas_enabled
+
+    user = getattr(getattr(request, "state", None), "saas_user", None)
+    if saas_enabled() and (user is None or user.role != "admin"):
+        raise HTTPException(status_code=403, detail={"error": "forbidden", "message": "Administrator role required"})
     return _overview_response(
         config,
         runtime_scheduler=getattr(request.app.state, "runtime_scheduler_service", None),

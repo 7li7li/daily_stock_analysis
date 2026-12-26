@@ -7,11 +7,12 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from api.deps import get_database_manager
 from api.v1.schemas.usage import UsageDashboardResponse, UsageSummaryResponse
 from src.storage import DatabaseManager
+from src.saas import saas_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -71,12 +72,20 @@ def _build_summary_payload(period: str, from_dt: datetime, to_dt: datetime, data
     description="Aggregate token consumption by period, call type, and model.",
 )
 def get_usage_summary(
+    request: Request,
     period: str = Query("month", description="'today' | 'month' | 'all'"),
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> UsageSummaryResponse:
     normalized_period = _normalize_period(period)
     from_dt, to_dt = _date_range(normalized_period)
-    data = db_manager.get_llm_usage_summary(from_dt, to_dt)
+    user = getattr(request.state, "saas_user", None)
+    user_id = user.id if saas_enabled() else None
+    if saas_enabled() and user is None:
+        raise HTTPException(status_code=401, detail={"error": "unauthorized", "message": "Login required"})
+    if user_id is None:
+        data = db_manager.get_llm_usage_summary(from_dt, to_dt)
+    else:
+        data = db_manager.get_llm_usage_summary(from_dt, to_dt, user_id=user_id)
     return UsageSummaryResponse(**_build_summary_payload(normalized_period, from_dt, to_dt, data))
 
 
@@ -87,14 +96,23 @@ def get_usage_summary(
     description="Return token totals, model breakdowns, and recent LLM call records.",
 )
 def get_usage_dashboard(
+    request: Request,
     period: str = Query("month", description="'today' | 'month' | 'all'"),
     limit: int = Query(50, ge=1, le=200, description="Recent call records to include"),
     db_manager: DatabaseManager = Depends(get_database_manager),
 ) -> UsageDashboardResponse:
     normalized_period = _normalize_period(period)
     from_dt, to_dt = _date_range(normalized_period)
-    data = db_manager.get_llm_usage_summary(from_dt, to_dt)
-    records = db_manager.get_llm_usage_records(from_dt, to_dt, limit=limit)
+    user = getattr(request.state, "saas_user", None)
+    user_id = user.id if saas_enabled() else None
+    if saas_enabled() and user is None:
+        raise HTTPException(status_code=401, detail={"error": "unauthorized", "message": "Login required"})
+    if user_id is None:
+        data = db_manager.get_llm_usage_summary(from_dt, to_dt)
+        records = db_manager.get_llm_usage_records(from_dt, to_dt, limit=limit)
+    else:
+        data = db_manager.get_llm_usage_summary(from_dt, to_dt, user_id=user_id)
+        records = db_manager.get_llm_usage_records(from_dt, to_dt, limit=limit, user_id=user_id)
     payload = _build_summary_payload(normalized_period, from_dt, to_dt, data)
     payload["recent_calls"] = [_enrich_call_record(row) for row in records]
     return UsageDashboardResponse(**payload)

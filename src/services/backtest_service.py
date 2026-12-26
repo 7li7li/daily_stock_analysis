@@ -281,7 +281,8 @@ class BacktestService:
                 aligned_codes_out=aligned_codes,
             )
 
-        if saved or aligned_existing_result_dates:
+        from src.saas import saas_enabled
+        if (saved or aligned_existing_result_dates) and not saas_enabled():
             summary_codes = set(touched_codes) | aligned_codes
             if aligned_existing_result_dates and query_code:
                 summary_codes.add(query_code)
@@ -748,6 +749,32 @@ class BacktestService:
             analysis_date_to=analysis_date_to, analysis_phase=analysis_phase,
         )
         lookup_code = OVERALL_SENTINEL_CODE if scope == "overall" else code
+        from src.saas import current_user_id, saas_enabled
+
+        if saas_enabled():
+            owner_id = current_user_id()
+            if owner_id is None:
+                return None
+            if eval_window_days is None:
+                eval_window_days = int(getattr(config, "backtest_eval_window_days", 10))
+            rows = self.repo.list_results(
+                code=code,
+                eval_window_days=eval_window_days,
+                engine_version=engine_version,
+                days=None,
+                limit=self.MAX_DYNAMIC_SUMMARY_ROWS + 1,
+                user_id=owner_id,
+            )
+            if not rows:
+                return None
+            return self._build_dynamic_summary(
+                rows=rows,
+                scope=scope,
+                code=lookup_code,
+                eval_window_days=eval_window_days,
+                engine_version=engine_version,
+                max_rows=self.MAX_DYNAMIC_SUMMARY_ROWS,
+            )
 
         phase_bucket = self._normalize_phase_filter(analysis_phase)
         if analysis_date_from is not None or analysis_date_to is not None or phase_bucket is not None:
@@ -1033,14 +1060,16 @@ class BacktestService:
             logger.warning(f"Failed to backfill daily data ({refill_code}): {exc}")
 
     def _recompute_summaries(self, *, touched_codes: List[str], eval_window_days: int, engine_version: str) -> None:
+        from src.saas import current_user_id, saas_enabled
+
+        owner_id = current_user_id() if saas_enabled() else None
         with self.db.get_session() as session:
             # overall
             overall_rows = session.execute(
                 select(BacktestResult).where(
-                    and_(
-                        BacktestResult.eval_window_days == eval_window_days,
-                        BacktestResult.engine_version == engine_version,
-                    )
+                    *([BacktestResult.user_id == owner_id] if saas_enabled() else []),
+                    BacktestResult.eval_window_days == eval_window_days,
+                    BacktestResult.engine_version == engine_version,
                 )
             ).scalars().all()
             overall_data = BacktestEngine.compute_summary(
@@ -1063,6 +1092,7 @@ class BacktestService:
                     select(BacktestResult).where(
                         and_(
                             *code_conditions,
+                            *([BacktestResult.user_id == owner_id] if saas_enabled() else []),
                             BacktestResult.eval_window_days == eval_window_days,
                             BacktestResult.engine_version == engine_version,
                         )
@@ -1258,6 +1288,11 @@ class BacktestService:
         raw_phase_counts: Optional[Dict[str, int]] = None,
     ) -> Dict[str, Any]:
         filtered_rows = [row for row in rows if getattr(row, "engine_version", None) == engine_version]
+        from src.saas import current_user_id, saas_enabled
+
+        owner_id = current_user_id() if saas_enabled() else None
+        if saas_enabled():
+            filtered_rows = [row for row in filtered_rows if getattr(row, "user_id", None) == owner_id]
         if eval_window_days is not None:
             summary_window_days = int(eval_window_days)
         else:
@@ -1303,6 +1338,8 @@ class BacktestService:
         if raw_phase_counts is not None:
             diagnostics["raw_phase_counts"] = raw_phase_counts
         summary["diagnostics"] = diagnostics
+        if scope == "overall":
+            summary["code"] = None
         summary["code"] = None if summary.get("code") == OVERALL_SENTINEL_CODE else summary.get("code")
         summary["computed_at"] = datetime.now().isoformat()
         return summary

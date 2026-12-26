@@ -1,15 +1,12 @@
-import React, { useState } from 'react';
-import { Activity, BarChart3, Bell, BriefcaseBusiness, Database, Gauge, Home, LogOut, MessageSquareQuote, Search, Settings2 } from 'lucide-react';
-import { NavLink, useLocation } from 'react-router-dom';
-import { useAuth } from '../../contexts/AuthContext';
+import React from 'react';
+import { Activity, BarChart3, Bell, BriefcaseBusiness, Database, Gauge, Home, MessageSquareQuote, Search, Settings2, UserRound, UsersRound } from 'lucide-react';
+import { NavLink } from 'react-router-dom';
 import { useAgentChatStore } from '../../stores/agentChatStore';
 import { useUiLanguage } from '../../contexts/UiLanguageContext';
+import { useAuth } from '../../contexts/AuthContext';
 import type { UiTextKey } from '../../i18n/uiText';
 import { cn } from '../../utils/cn';
-import { ConfirmDialog } from '../common/ConfirmDialog';
 import { StatusDot } from '../common/StatusDot';
-import { UiLanguageToggle } from '../i18n/UiLanguageToggle';
-import { ThemeToggle } from '../theme/ThemeToggle';
 
 type SidebarNavProps = {
   collapsed?: boolean;
@@ -27,7 +24,7 @@ type NavItem = {
 };
 
 type NavGroup = {
-  key: 'research' | 'portfolio' | 'system';
+  key: 'research' | 'portfolio' | 'system' | 'account';
   labelKey: UiTextKey;
   items: NavItem[];
 };
@@ -64,11 +61,30 @@ const NAV_GROUPS: NavGroup[] = [
 ];
 
 export const SidebarNav: React.FC<SidebarNavProps> = ({ collapsed = false, onNavigate, variant = 'default' }) => {
-  const { authEnabled, logout } = useAuth();
-  const location = useLocation();
   const { t } = useUiLanguage();
+  const { saasMode, user } = useAuth();
   const completionBadge = useAgentChatStore((state) => state.completionBadge);
-  const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
+  const isSaasUser = saasMode && user?.role !== 'admin';
+  const navGroups: NavGroup[] = saasMode
+    ? [
+        ...NAV_GROUPS.map((group) => ({
+        ...group,
+        items: isSaasUser
+          ? group.items.filter((item) => item.key !== 'data' && item.key !== 'settings')
+          : group.items,
+      })),
+        {
+          key: 'account' as const,
+          labelKey: 'layout.navGroup.account',
+          items: [
+            { key: 'account', labelKey: 'layout.nav.account', to: '/account', icon: UserRound },
+            ...(user?.role === 'admin'
+              ? [{ key: 'admin-users', labelKey: 'layout.nav.adminUsers' as const, to: '/admin/users', icon: UsersRound }]
+              : []),
+          ],
+        },
+      ]
+    : NAV_GROUPS;
   const isRail = variant === 'rail';
   const itemBaseClass = cn(
     'group relative flex h-[var(--nav-item-height)] w-full items-center overflow-hidden rounded-2xl border border-transparent text-sm leading-none text-secondary-text transition-all',
@@ -109,7 +125,7 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({ collapsed = false, onNav
       </div>
 
       <nav className={cn('flex flex-col gap-1.5', isRail ? 'min-h-0 overflow-y-auto' : 'flex-1')} aria-label={t('layout.mainNav')}>
-        {NAV_GROUPS.map((group, groupIndex) => (
+        {navGroups.map((group, groupIndex) => (
           <React.Fragment key={group.key}>
             {!collapsed && !isRail ? (
               <p
@@ -165,56 +181,6 @@ export const SidebarNav: React.FC<SidebarNavProps> = ({ collapsed = false, onNav
 
       </nav>
 
-      <div className="mt-1.5 flex shrink-0 flex-col gap-1.5">
-        <ThemeToggle
-          variant={isRail ? 'rail' : 'nav'}
-          collapsed={collapsed}
-          wrapperClassName="w-full"
-          triggerClassName={itemInteractiveClass}
-          triggerActiveClassName={itemActiveClass}
-          iconClassName={itemIconClass}
-          labelClassName={itemLabelClass}
-        />
-        <UiLanguageToggle
-          variant={isRail ? 'rail' : 'nav'}
-          collapsed={collapsed}
-          wrapperClassName="w-full"
-          triggerClassName={itemInteractiveClass}
-          triggerActiveClassName={itemActiveClass}
-          iconClassName={itemIconClass}
-          labelClassName={itemLabelClass}
-        />
-      </div>
-
-      {authEnabled ? (
-        <button
-          type="button"
-          onClick={() => setShowLogoutConfirm(true)}
-          className={cn(
-            itemInteractiveClass,
-            'shrink-0',
-            isRail ? 'mt-1.5' : 'mt-5'
-          )}
-        >
-          <LogOut className={itemIconClass} />
-          {!collapsed ? <span className={itemLabelClass}>{t('layout.logout')}</span> : null}
-        </button>
-      ) : null}
-
-      <ConfirmDialog
-        isOpen={showLogoutConfirm}
-        title={t('layout.logoutTitle')}
-        message={t(/^\/settings\/?$/.test(location.pathname) ? 'layout.logoutSettingsMessage' : 'layout.logoutMessage')}
-        confirmText={t('layout.logoutConfirm')}
-        cancelText={t('common.cancel')}
-        isDanger
-        onConfirm={() => {
-          setShowLogoutConfirm(false);
-          onNavigate?.();
-          void logout();
-        }}
-        onCancel={() => setShowLogoutConfirm(false)}
-      />
     </div>
   );
 };

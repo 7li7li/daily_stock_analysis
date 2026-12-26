@@ -8,7 +8,7 @@ import json
 import os
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -29,6 +29,7 @@ from src.services.alert_service import AlertService
 from src.services.alert_worker import AlertWorker
 from src.services.decision_signal_service import DecisionSignalService
 from src.storage import DatabaseManager
+from src.saas import set_current_user, reset_current_user
 
 
 class AlertIndicatorHelperTestCase(unittest.TestCase):
@@ -380,11 +381,17 @@ class AlertWorkerTestCase(unittest.TestCase):
         os.environ["DATABASE_PATH"] = str(self.db_path)
         Config.reset_instance()
         DatabaseManager.reset_instance()
+        self._old_saas_mode = os.environ.get("SAAS_MODE")
+        os.environ["SAAS_MODE"] = "false"
         self.service = AlertService()
 
     def tearDown(self) -> None:
         DatabaseManager.reset_instance()
         Config.reset_instance()
+        if self._old_saas_mode is None:
+            os.environ.pop("SAAS_MODE", None)
+        else:
+            os.environ["SAAS_MODE"] = self._old_saas_mode
         os.environ.pop("ENV_FILE", None)
         os.environ.pop("DATABASE_PATH", None)
         self.temp_dir.cleanup()
@@ -2005,6 +2012,113 @@ class AlertWorkerTestCase(unittest.TestCase):
         self.assertEqual(len(triggers), 1)
         self.assertEqual(triggers[0]["target"], "account:all")
         self.assertIn("account_id", triggers[0]["diagnostics"])
+
+    def test_saas_worker_only_evaluates_and_records_for_subscribed_tenants(self) -> None:
+        os.environ["SAAS_MODE"] = "true"
+        db = DatabaseManager.get_instance()
+        first_user = "tenant-alert-one"
+        second_user = "tenant-alert-two"
+        from src.saas import _utcnow
+
+        now = _utcnow()
+        with db.get_session() as session:
+            from src.storage import SaaSUser, SubscriptionPlan, UserSubscription
+
+            plan = SubscriptionPlan(
+                id="tenant-alert-plan", name="Alert test", monthly_token_limit=1000,
+                max_concurrent_tasks=1, is_active=True,
+            )
+            session.add(plan)
+            session.add_all([
+                SaaSUser(id=first_user, email="alert-one@example.test", password_hash="x", role="user"),
+                SaaSUser(id=second_user, email="alert-two@example.test", password_hash="x", role="user"),
+            ])
+            session.flush()
+            session.add_all([
+                UserSubscription(
+                    id="tenant-alert-sub-one", user_id=first_user, plan_id=plan.id, status="active",
+                    period_start=now, period_end=now + timedelta(days=30),
+                ),
+                UserSubscription(
+                    id="tenant-alert-sub-two", user_id=second_user, plan_id=plan.id, status="active",
+                    period_start=now, period_end=now + timedelta(days=30),
+                ),
+            ])
+            session.commit()
+
+        created_rules = {}
+        for user_id, target in ((first_user, "600519"), (second_user, "000001")):
+            token = set_current_user(user_id)
+            try:
+                created_rules[user_id] = self._create_rule(target=target)
+                self.assertEqual(len(self.service.repo.list_enabled_rules()), 1)
+            finally:
+                reset_current_user(token)
+
+        from sqlalchemy import select
+        from src.saas import admin_filter_bypass_context
+        from src.storage import SaaSUser, UserSubscription
+        with admin_filter_bypass_context(), db.get_session() as session:
+            subscribed_users = session.execute(
+                select(SaaSUser.id).join(UserSubscription, UserSubscription.user_id == SaaSUser.id)
+                .where(UserSubscription.status == "active", UserSubscription.period_end > datetime.now())
+            ).scalars().all()
+        self.assertEqual(set(subscribed_users), {first_user, second_user})
+
+        seen_owners = []
+
+        async def _trigger(rule_obj, *_args, **_kwargs):
+            from src.saas import current_user_id
+
+            seen_owners.append(current_user_id())
+            return {
+                "rule_id": self.service._runtime_rule_id(rule_obj),
+                "record_status": "triggered", "triggered": True,
+                "observed_value": 1810.0, "threshold": 1800.0,
+                "data_source": "realtime_quote", "data_timestamp": datetime(2026, 5, 20, 10),
+                "reason": "above threshold", "message": "above threshold",
+            }
+
+        worker = AlertWorker(config_provider=lambda: self._config(json.dumps([
+            {"stock_code": "300001", "alert_type": "price_cross", "direction": "above", "price": 5},
+        ])), service=self.service, notifier=self._notifier())
+        token = set_current_user(first_user)
+        try:
+            self.assertEqual(len(self.service.repo.list_enabled_rules()), 1)
+        finally:
+            reset_current_user(token)
+        with patch.object(self.service, "_evaluate_rule", new=_trigger), patch.object(
+            worker, "_attach_decision_signal_summary_safely"
+        ), patch.object(worker, "_send_notification_safely", return_value=self._dispatch_result(False)):
+            stats = worker.run_once()
+
+        self.assertEqual(stats["loaded"], 2)
+        self.assertEqual(stats["recorded"], 2)
+        self.assertEqual(seen_owners, [first_user, second_user])
+        self.assertIsNone(__import__("src.saas", fromlist=["current_user_id"]).current_user_id())
+
+        for user_id in (first_user, second_user):
+            token = set_current_user(user_id)
+            try:
+                triggers = self.service.list_triggers(page_size=10)
+                notifications = self.service.list_notifications(page_size=10)
+                own_rule = self.service.repo.get_rule(created_rules[user_id]["id"])
+            finally:
+                reset_current_user(token)
+            self.assertEqual(triggers["total"], 1)
+            self.assertEqual(notifications["total"], 1)
+            self.assertEqual(own_rule.user_id, user_id)
+
+    def test_saas_worker_ignores_legacy_global_alert_rules(self) -> None:
+        os.environ["SAAS_MODE"] = "true"
+        config = self._config(json.dumps([
+            {"stock_code": "600519", "alert_type": "price_cross", "direction": "above", "price": 5},
+        ]))
+        worker = AlertWorker(config_provider=lambda: config, service=self.service)
+
+        runtime_rules = worker._load_runtime_rules(config)
+
+        self.assertEqual(runtime_rules, [])
 
 
 if __name__ == "__main__":
