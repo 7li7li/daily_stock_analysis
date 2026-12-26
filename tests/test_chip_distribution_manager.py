@@ -4,6 +4,11 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pandas as pd
+import pytest
+from requests.exceptions import ProxyError
+
+from data_provider.akshare_fetcher import AkshareFetcher, _fetch_eastmoney_chip_frame
 from data_provider.base import DataFetcherManager
 from data_provider.realtime_types import ChipDistribution, get_chip_circuit_breaker
 
@@ -155,3 +160,49 @@ def test_manager_records_failed_chip_attempt_and_falls_back_to_next_fetcher():
         "provider_run_started",
         "provider_run",
     ]
+
+
+@pytest.mark.parametrize("proxy_recovers", [True, False])
+def test_akshare_chip_retries_proxy_failure_and_records_exhausted_error(monkeypatch, proxy_recovers):
+    breaker = get_chip_circuit_breaker()
+    breaker.reset()
+    fetcher = AkshareFetcher(sleep_min=0, sleep_max=0)
+    fallback_chip = ChipDistribution(code="600519", avg_cost=12.5, concentration_90=0.13)
+    fallback = _ChipFetcher("FallbackFetcher", fetcher.priority + 1, fallback_chip)
+    manager = DataFetcherManager(fetchers=[fetcher, fallback])
+    frame = pd.DataFrame([{
+        "日期": "2026-12-25",
+        "获利比例": 0.61,
+        "平均成本": 12.3,
+        "90集中度": 0.13,
+        "70集中度": 0.08,
+    }])
+
+    def run_worker(func, stock_code, *, timeout, call_name, enable_eastmoney_patch):
+        assert timeout == 15
+        assert call_name == "stock_cyq_em"
+        assert enable_eastmoney_patch == fetcher._enable_eastmoney_patch
+        return func(stock_code)
+
+    monkeypatch.setattr("data_provider.akshare_fetcher._akshare_call_with_timeout", run_worker)
+    monkeypatch.setattr(_fetch_eastmoney_chip_frame.retry, "sleep", lambda _: None)
+    retry_result = frame if proxy_recovers else ProxyError("proxy disconnected again")
+    with patch("akshare.stock_cyq_em", side_effect=[ProxyError("proxy disconnected"), retry_result]) as api_call:
+        try:
+            chip, diagnostics, flow_events = _run_with_chip_diagnostics(manager)
+        finally:
+            breaker.reset()
+
+    assert api_call.call_count == 2
+    api_call.assert_called_with(symbol="600519")
+    akshare_run = diagnostics["provider_runs"][0]
+    if proxy_recovers:
+        assert chip.avg_cost == 12.3
+        assert fallback.calls == 0
+        assert akshare_run["success"] is True
+    else:
+        assert chip is fallback_chip
+        assert akshare_run["success"] is False
+        assert akshare_run["error_type"] == "ProxyError"
+        assert akshare_run["fallback_to"] == "FallbackFetcher"
+        assert "Proxy connection failed" in flow_events[1]["message"]

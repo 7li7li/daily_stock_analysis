@@ -40,6 +40,7 @@ from tenacity import (
     retry,
     stop_after_attempt,
     wait_exponential,
+    wait_fixed,
     retry_if_exception_type,
     before_sleep_log,
 )
@@ -68,6 +69,7 @@ TENCENT_REALTIME_ENDPOINT = "qt.gtimg.cn/q"
 _AKSHARE_HISTORY_CALL_TIMEOUT = 30.0
 _AKSHARE_MARKET_STATS_CALL_TIMEOUT = 30.0
 _AKSHARE_BOARD_RANKINGS_CALL_TIMEOUT = 8.0
+_AKSHARE_CHIP_CALL_TIMEOUT = 15.0
 _AKSHARE_TIMEOUT_PROCESS_JOIN_GRACE = 1.0
 _AKSHARE_TIMEOUT_PROCESS_START_METHOD = "spawn"
 
@@ -406,6 +408,18 @@ def _terminate_akshare_process(process) -> None:
     if process.is_alive():
         process.kill()
         process.join(_AKSHARE_TIMEOUT_PROCESS_JOIN_GRACE)
+
+
+@retry(
+    stop=stop_after_attempt(2),
+    wait=wait_fixed(1),
+    retry=retry_if_exception_type((requests.exceptions.ConnectionError, requests.exceptions.Timeout)),
+    reraise=True,
+)
+def _fetch_eastmoney_chip_frame(stock_code: str) -> pd.DataFrame:
+    import akshare as ak
+
+    return ak.stock_cyq_em(symbol=stock_code)
 
 
 class AkshareFetcher(BaseFetcher):
@@ -1935,10 +1949,9 @@ class AkshareFetcher(BaseFetcher):
             stock_code: 股票代码
             
         Returns:
-            ChipDistribution 对象（最新一天的数据），获取失败返回 None
+            ChipDistribution 对象（最新一天的数据），无数据时返回 None。
+            请求异常交由 DataFetcherManager 记录并尝试备用数据源。
         """
-        import akshare as ak
-
         # 美股没有筹码分布数据（Akshare 不支持）
         if _is_us_code(stock_code):
             logger.debug(f"[API Skip] {stock_code} is a US stock, no chip distribution data")
@@ -1954,54 +1967,54 @@ class AkshareFetcher(BaseFetcher):
             logger.debug(f"[API Skip] {stock_code} is an ETF/index, no chip distribution data")
             return None
         
+        self._set_random_user_agent()
+        self._enforce_rate_limit()
+
+        logger.info("[API Call] ak.stock_cyq_em(symbol=%s) fetching chip distribution", stock_code)
+        api_start = time.monotonic()
         try:
-            # 防封禁策略
-            self._set_random_user_agent()
-            self._enforce_rate_limit()
-            
-            logger.info(f"[API Call] ak.stock_cyq_em(symbol={stock_code}) fetching chip distribution...")
-            import time as _time
-            api_start = _time.time()
-            
-            df = ak.stock_cyq_em(symbol=stock_code)
-            
-            api_elapsed = _time.time() - api_start
-            
-            if df.empty:
-                logger.warning(f"[API Response] ak.stock_cyq_em returned empty data, elapsed {api_elapsed:.2f}s")
-                return None
-            
-            logger.info(f"[API Response] ak.stock_cyq_em succeeded: {len(df)} days, elapsed {api_elapsed:.2f}s")
-            logger.debug(f"[API Response] Chip distribution columns: {list(df.columns)}")
-            
-            # 取最新一天的数据
-            latest = df.iloc[-1]
-            
-            # 使用 realtime_types.py 中的统一转换函数
-            chip = ChipDistribution(
-                code=stock_code,
-                date=str(latest.get('日期', '')),
-                profit_ratio=safe_float(latest.get('获利比例')),
-                avg_cost=safe_float(latest.get('平均成本')),
-                cost_90_low=safe_float(latest.get('90成本-低')),
-                cost_90_high=safe_float(latest.get('90成本-高')),
-                concentration_90=safe_float(latest.get('90集中度')),
-                cost_70_low=safe_float(latest.get('70成本-低')),
-                cost_70_high=safe_float(latest.get('70成本-高')),
-                concentration_70=safe_float(latest.get('70集中度')),
+            df = _akshare_call_with_timeout(
+                _fetch_eastmoney_chip_frame,
+                stock_code,
+                timeout=_AKSHARE_CHIP_CALL_TIMEOUT,
+                call_name="stock_cyq_em",
+                enable_eastmoney_patch=self._enable_eastmoney_patch,
             )
-            
-            logger.info(
-                f"[Chip Distribution] {stock_code} date={chip.date}: profit_ratio={chip.profit_ratio:.1%}, "
-                f"avg_cost={chip.avg_cost}, 90%_concentration={chip.concentration_90:.2%}, "
-                f"70%_concentration={chip.concentration_70:.2%}"
-            )
-            return chip
-            
-        except Exception as e:
-            logger.error(f"[API Error] Failed to fetch chip distribution for {stock_code}: {e}")
+        except requests.exceptions.ProxyError as exc:
+            raise DataFetchError("Proxy connection failed while fetching Eastmoney chip distribution") from exc
+        except (TimeoutError, requests.exceptions.Timeout) as exc:
+            raise DataFetchError("Eastmoney chip distribution request timed out") from exc
+        except requests.exceptions.ConnectionError as exc:
+            raise DataFetchError("Connection failed while fetching Eastmoney chip distribution") from exc
+
+        api_elapsed = time.monotonic() - api_start
+        if df.empty:
+            logger.warning("[API Response] ak.stock_cyq_em returned empty data in %.2fs", api_elapsed)
             return None
     
+        latest = df.iloc[-1]
+        chip = ChipDistribution(
+            code=stock_code,
+            date=str(latest.get('日期', '')),
+            profit_ratio=safe_float(latest.get('获利比例')),
+            avg_cost=safe_float(latest.get('平均成本')),
+            cost_90_low=safe_float(latest.get('90成本-低')),
+            cost_90_high=safe_float(latest.get('90成本-高')),
+            concentration_90=safe_float(latest.get('90集中度')),
+            cost_70_low=safe_float(latest.get('70成本-低')),
+            cost_70_high=safe_float(latest.get('70成本-高')),
+            concentration_70=safe_float(latest.get('70集中度')),
+        )
+        if None in (chip.profit_ratio, chip.concentration_90, chip.concentration_70):
+            logger.warning("[API Response] ak.stock_cyq_em returned incomplete chip data for %s", stock_code)
+            return None
+
+        logger.info(
+            "[API Response] ak.stock_cyq_em returned %d days in %.2fs for %s, latest=%s, avg_cost=%s",
+            len(df), api_elapsed, stock_code, chip.date, chip.avg_cost,
+        )
+        return chip
+
     def get_enhanced_data(self, stock_code: str, days: int = 60) -> Dict[str, Any]:
         """
         获取增强数据（历史K线 + 实时行情 + 筹码分布）
@@ -2031,7 +2044,10 @@ class AkshareFetcher(BaseFetcher):
         result['realtime_quote'] = self.get_realtime_quote(stock_code)
         
         # 获取筹码分布
-        result['chip_distribution'] = self.get_chip_distribution(stock_code)
+        try:
+            result['chip_distribution'] = self.get_chip_distribution(stock_code)
+        except Exception as exc:
+            logger.warning("Failed to fetch chip distribution for %s: %s", stock_code, exc)
         
         return result
 
