@@ -68,7 +68,7 @@ Once the connection test passes, proceed to the next step.
 
 Go to:
 
-`Settings -> Basic`
+`Settings -> Watchlist`
 
 Find **Watchlist (`STOCK_LIST`)** and enter:
 

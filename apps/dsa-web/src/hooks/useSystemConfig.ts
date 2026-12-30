@@ -41,6 +41,7 @@ type SaveResult = {
 
 const CATEGORY_DISPLAY_ORDER: Record<string, number> = {
   base: 10,
+  watchlist: 12,
   ai_model: 20,
   data_source: 30,
   notification: 40,
@@ -275,7 +276,9 @@ export function useSystemConfig() {
         return nextDraft;
       });
 
-      const defaultCategory = sorted[0]?.schema?.category || 'base';
+      const defaultCategory = sorted.some((item) => item.schema?.category === 'base')
+        ? 'base'
+        : sorted[0]?.schema?.category || 'base';
       setActiveCategory((current) => {
         const exists = sorted.some((item) => item.schema?.category === current);
         return exists ? current : defaultCategory;

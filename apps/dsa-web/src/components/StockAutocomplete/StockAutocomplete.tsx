@@ -164,10 +164,17 @@ function StockAutocompleteInner({
     }
 
     const rect = inputRef.current.getBoundingClientRect();
+    const viewportPadding = 12;
+    const maxWidth = Math.max(0, window.innerWidth - viewportPadding * 2);
+    const width = Math.min(Math.max(rect.width, 280), maxWidth);
+    const left = Math.min(
+      Math.max(rect.left, viewportPadding),
+      Math.max(viewportPadding, window.innerWidth - width - viewportPadding),
+    );
     setDropdownStyle({
       top: rect.bottom,
-      left: rect.left,
-      width: `${rect.width}px`,
+      left,
+      width: `${width}px`,
     });
   };
 

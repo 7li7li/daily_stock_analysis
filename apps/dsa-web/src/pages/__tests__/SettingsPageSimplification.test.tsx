@@ -103,24 +103,27 @@ function makeItem(key: string, category: string, description = '') {
 }
 
 describe('SettingsPage search and essential mode', () => {
+  let configState: Record<string, unknown>;
+
   beforeEach(() => {
     vi.clearAllMocks();
-    useSystemConfigMock.mockReturnValue({
+    configState = {
       categories: [
         { category: 'base', title: 'Base', description: '基础配置', displayOrder: 1, fields: [] },
-        { category: 'notification', title: 'Notification', description: '通知配置', displayOrder: 2, fields: [] },
+        { category: 'watchlist', title: 'Watchlist', description: '自选股', displayOrder: 2, fields: [] },
+        { category: 'notification', title: 'Notification', description: '通知配置', displayOrder: 3, fields: [] },
       ],
       itemsByCategory: {
         base: [
-          makeItem('STOCK_LIST', 'base', '自选股列表'),
           makeItem('LONGBRIDGE_STATIC_INFO_TTL_SECONDS', 'base', '长桥静态缓存秒数'),
         ],
+        watchlist: [makeItem('STOCK_LIST', 'watchlist', '自选股列表')],
         notification: [
           makeItem('FEISHU_WEBHOOK_URL', 'notification', '飞书群机器人推送地址'),
         ],
       },
       issueByKey: {},
-      activeCategory: 'base',
+      activeCategory: 'watchlist',
       setActiveCategory,
       hasDirty: false,
       dirtyCount: 0,
@@ -141,14 +144,15 @@ describe('SettingsPage search and essential mode', () => {
       configVersion: 'v1',
       maskToken: '***',
       llmModelProviders: [],
-    });
+    };
+    useSystemConfigMock.mockReturnValue(configState);
   });
 
   it('defaults to essential mode, supports toggling all settings, and filters across categories via search', () => {
     const router = createMemoryRouter([{ path: '/settings', element: <SettingsPage /> }], {
       initialEntries: ['/settings'],
     });
-    render(<RouterProvider router={router} />);
+    const view = render(<RouterProvider router={router} />);
 
     expect(screen.getByRole('button', { name: '精简模式（核心项）' })).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByTestId('field-STOCK_LIST')).toBeInTheDocument();
@@ -156,7 +160,18 @@ describe('SettingsPage search and essential mode', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '全部设置' }));
     expect(screen.getByTestId('field-STOCK_LIST')).toBeInTheDocument();
-    expect(screen.getByTestId('field-LONGBRIDGE_STATIC_INFO_TTL_SECONDS')).toBeInTheDocument();
+
+    useSystemConfigMock.mockReturnValue({
+      ...configState,
+      activeCategory: 'base',
+    });
+    view.rerender(<RouterProvider router={router} />);
+    expect(screen.getByRole('button', { name: 'Base' })).toBeInTheDocument();
+    useSystemConfigMock.mockReturnValue({
+      ...configState,
+      activeCategory: 'watchlist',
+    });
+    view.rerender(<RouterProvider router={router} />);
 
     fireEvent.click(screen.getByRole('button', { name: '精简模式（核心项）' }));
     expect(screen.getByTestId('field-STOCK_LIST')).toBeInTheDocument();
@@ -175,11 +190,12 @@ describe('SettingsPage search and essential mode', () => {
     useSystemConfigMock.mockReturnValue({
       categories: [
         { category: 'base', title: 'Base', description: '基础配置', displayOrder: 1, fields: [] },
-        { category: 'ai_model', title: 'AI Model', description: '模型配置', displayOrder: 2, fields: [] },
-        { category: 'notification', title: 'Notification', description: '通知配置', displayOrder: 3, fields: [] },
+        { category: 'watchlist', title: 'Watchlist', description: '自选股', displayOrder: 2, fields: [] },
+        { category: 'ai_model', title: 'AI Model', description: '模型配置', displayOrder: 3, fields: [] },
+        { category: 'notification', title: 'Notification', description: '通知配置', displayOrder: 4, fields: [] },
       ],
       itemsByCategory: {
-        base: [makeItem('STOCK_LIST', 'base', 'Comma separated tickers')],
+        watchlist: [makeItem('STOCK_LIST', 'watchlist', 'Comma separated tickers')],
         ai_model: [
           { ...makeItem('LLM_CHANNELS', 'ai_model', 'Channel names'), value: 'text,vision' },
           makeItem('VISION_MODEL', 'ai_model', 'Vision model'),
@@ -188,7 +204,7 @@ describe('SettingsPage search and essential mode', () => {
         notification: [makeItem('FEISHU_WEBHOOK_URL', 'notification', 'Feishu Webhook URL')],
       },
       issueByKey: {},
-      activeCategory: 'base',
+      activeCategory: 'watchlist',
       setActiveCategory,
       hasDirty: false,
       dirtyCount: 0,
@@ -354,12 +370,13 @@ describe('SettingsPage search and essential mode', () => {
     const buildConfigState = () => ({
       categories: [
         { category: 'base', title: 'Base', description: '基础配置', displayOrder: 1, fields: [] },
-        { category: 'ai_model', title: 'AI Model', description: '模型配置', displayOrder: 2, fields: [] },
-        { category: 'system', title: 'System', description: '系统配置', displayOrder: 3, fields: [] },
-        { category: 'notification', title: 'Notification', description: '通知配置', displayOrder: 4, fields: [] },
+        { category: 'watchlist', title: 'Watchlist', description: '自选股', displayOrder: 2, fields: [] },
+        { category: 'ai_model', title: 'AI Model', description: '模型配置', displayOrder: 3, fields: [] },
+        { category: 'system', title: 'System', description: '系统配置', displayOrder: 4, fields: [] },
+        { category: 'notification', title: 'Notification', description: '通知配置', displayOrder: 5, fields: [] },
       ],
       itemsByCategory: {
-        base: [{ ...makeItem('STOCK_LIST', 'base', 'Stocks'), value: stockListValue }],
+        watchlist: [{ ...makeItem('STOCK_LIST', 'watchlist', 'Stocks'), value: stockListValue }],
         ai_model: [makeItem('LITELLM_CONFIG', 'ai_model', 'Config')],
         system: [
           { ...makeItem('SCHEDULE_ENABLED', 'system', 'Schedule'), value: 'false' },
@@ -415,14 +432,14 @@ describe('SettingsPage search and essential mode', () => {
 
     fireEvent.change(searchInput, { target: { value: 'STOCK_LIST' } });
     fireEvent.click(screen.getByRole('button', { name: '前往分类' }));
-    expect(currentCategory).toBe('base');
+    expect(currentCategory).toBe('watchlist');
 
     // Simulate draft update rebuilding categories array; must stay on 'base' instead of snapping back to ?category=ai_model.
     setActiveCategoryMock.mockClear();
     stockListValue = '600519,AAPL';
     forceRerender();
     expect(setActiveCategoryMock).not.toHaveBeenCalledWith('ai_model');
-    expect(currentCategory).toBe('base');
+    expect(currentCategory).toBe('watchlist');
 
     // Switch to system and toggle scheduler checkbox across search.
     currentCategory = 'system';

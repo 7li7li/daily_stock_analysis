@@ -1,5 +1,5 @@
 import type React from 'react';
-import { Bell, Bot, Database, Layers3, LineChart, Settings2, SlidersHorizontal } from 'lucide-react';
+import { Bell, Bot, Database, Layers3, LineChart, Settings2, SlidersHorizontal, Star } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { Badge } from '../common';
 import { useUiLanguage } from '../../contexts/UiLanguageContext';
@@ -17,6 +17,7 @@ interface SettingsCategoryNavProps {
 const categoryIconMap: Partial<Record<SystemConfigCategory, LucideIcon>> = {
   system: Settings2,
   base: SlidersHorizontal,
+  watchlist: Star,
   data_source: Database,
   ai_model: Layers3,
   notification: Bell,

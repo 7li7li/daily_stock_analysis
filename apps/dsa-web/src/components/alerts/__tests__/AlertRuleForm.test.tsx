@@ -14,6 +14,30 @@ vi.mock('../../../api/portfolio', () => ({
   },
 }));
 
+vi.mock('../../StockAutocomplete', () => ({
+  StockAutocomplete: ({
+    value,
+    onChange,
+    onSubmit,
+    ariaLabel,
+  }: {
+    value: string;
+    onChange: (value: string) => void;
+    onSubmit: (code: string, name?: string, source?: 'manual' | 'autocomplete', metadata?: { displayCode?: string }) => void;
+    ariaLabel?: string;
+  }) => (
+    <div>
+      <input aria-label={ariaLabel} value={value} onChange={(event) => onChange(event.target.value)} />
+      <button
+        type="button"
+        onClick={() => onSubmit('SH600519', '贵州茅台', 'autocomplete', { displayCode: '600519' })}
+      >
+        选择贵州茅台
+      </button>
+    </div>
+  ),
+}));
+
 describe('AlertRuleForm', () => {
   const onSubmit = vi.fn();
 
@@ -53,6 +77,21 @@ describe('AlertRuleForm', () => {
         enabled: true,
       });
     });
+  });
+
+  it('submits the canonical stock selected from autocomplete suggestions', async () => {
+    render(<AlertRuleForm onSubmit={onSubmit} />);
+
+    fireEvent.click(screen.getByRole('button', { name: '选择贵州茅台' }));
+    expect(screen.getByLabelText('标的代码')).toHaveValue('600519');
+    fireEvent.change(screen.getByLabelText('价格阈值'), { target: { value: '1800' } });
+    fireEvent.click(screen.getByRole('button', { name: '创建规则' }));
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
+      targetScope: 'single_symbol',
+      target: 'SH600519',
+      alertType: 'price_cross',
+    })));
   });
 
   it('submits a price_change_percent rule payload', async () => {

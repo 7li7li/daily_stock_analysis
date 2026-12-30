@@ -360,9 +360,10 @@ function createDesktopRuntime(overrides: Record<string, unknown> = {}) {
 const baseCategories = [
   { category: 'system', title: 'System', description: '系统设置', displayOrder: 1, fields: [] },
   { category: 'base', title: 'Base', description: '基础配置', displayOrder: 2, fields: [] },
-  { category: 'ai_model', title: 'AI', description: '模型配置', displayOrder: 3, fields: [] },
-  { category: 'notification', title: 'Notification', description: '通知配置', displayOrder: 4, fields: [] },
-  { category: 'agent', title: 'Agent', description: 'Agent 配置', displayOrder: 5, fields: [] },
+  { category: 'watchlist', title: 'Watchlist', description: '自选股', displayOrder: 3, fields: [] },
+  { category: 'ai_model', title: 'AI', description: '模型配置', displayOrder: 4, fields: [] },
+  { category: 'notification', title: 'Notification', description: '通知配置', displayOrder: 5, fields: [] },
+  { category: 'agent', title: 'Agent', description: 'Agent 配置', displayOrder: 6, fields: [] },
 ];
 
 type ConfigState = {
@@ -418,7 +419,8 @@ function buildSystemConfigState(overrides: ConfigOverride = {}) {
           },
         },
       ],
-      base: [
+      base: [],
+      watchlist: [
         {
           key: 'STOCK_LIST',
           value: 'SH600000',
@@ -426,7 +428,7 @@ function buildSystemConfigState(overrides: ConfigOverride = {}) {
           isMasked: false,
           schema: {
             key: 'STOCK_LIST',
-            category: 'base',
+            category: 'watchlist',
             dataType: 'string',
             uiControl: 'textarea',
             isSensitive: false,
@@ -730,7 +732,7 @@ describe('SettingsPage', () => {
 
     expect(await screen.findByTestId('first-run-setup-card')).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '首次启动配置检查' })).toBeInTheDocument();
-    expect(screen.getByText('自选股')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'merge stock list' })).toBeInTheDocument();
     expect(screen.getAllByText('已配置')).toHaveLength(2);
 
     fireEvent.click(screen.getByRole('button', { name: '配置模型' }));
@@ -738,7 +740,7 @@ describe('SettingsPage', () => {
     fireEvent.click(screen.getByRole('button', { name: '配置通知' }));
 
     expect(setActiveCategory).toHaveBeenNthCalledWith(1, 'ai_model');
-    expect(setActiveCategory).toHaveBeenNthCalledWith(2, 'base');
+    expect(setActiveCategory).toHaveBeenNthCalledWith(2, 'watchlist');
     expect(setActiveCategory).toHaveBeenNthCalledWith(3, 'notification');
   });
 
@@ -746,13 +748,30 @@ describe('SettingsPage', () => {
     const scrollIntoView = HTMLElement.prototype.scrollIntoView;
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'base' }));
 
-    renderSettingsPage();
+    const page = renderSettingsPage();
 
     expect(await screen.findByTestId('first-run-setup-card')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '维护自选股' }));
 
-    expect(scrollIntoView).toHaveBeenCalled();
+    await waitFor(() => expect(setActiveCategory).toHaveBeenCalledWith('watchlist'));
+    useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'watchlist' }));
+    page.rerenderSettingsPage();
+    await waitFor(() => expect(scrollIntoView).toHaveBeenCalled());
     expect(document.activeElement).toBe(document.getElementById('setting-STOCK_LIST'));
+  });
+
+  it('keeps setup and intelligent import in base while the stock list field is in watchlist', async () => {
+    useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'watchlist' }));
+    const page = renderSettingsPage();
+
+    expect(await screen.findByTestId('settings-field-STOCK_LIST')).toBeInTheDocument();
+    expect(screen.queryByTestId('first-run-setup-card')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'merge stock list' })).not.toBeInTheDocument();
+
+    useSystemConfigMock.mockReturnValue(buildSystemConfigState({ activeCategory: 'base' }));
+    page.rerenderSettingsPage();
+    expect(await screen.findByTestId('first-run-setup-card')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'merge stock list' })).toBeInTheDocument();
   });
 
   it('applies category from the search string and scrolls to desktop version info', async () => {
@@ -1535,7 +1554,7 @@ describe('SettingsPage', () => {
       const updatedMap = new Map(items.map((item) => [item.key, item.value]));
       useSystemConfigMock.mockReturnValue({
         ...baseState,
-        activeCategory: 'base',
+        activeCategory: 'watchlist',
         hasDirty: false,
         dirtyCount: 0,
         getChangedItems: () => [],
@@ -1559,10 +1578,10 @@ describe('SettingsPage', () => {
     await waitFor(() => expect(topSaveButton).toBeEnabled());
     expect(topSaveButton).toHaveTextContent('保存配置 (1)');
 
-    // Switch to base category and also edit STOCK_LIST so both drafts are dirty simultaneously.
+    // Switch to the watchlist category and also edit STOCK_LIST so both drafts are dirty simultaneously.
     useSystemConfigMock.mockReturnValue({
       ...baseState,
-      activeCategory: 'base',
+      activeCategory: 'watchlist',
       hasDirty: true,
       dirtyCount: 1,
       getChangedItems: () => [{ key: 'STOCK_LIST', value: '600519,AAPL' }],
@@ -1597,7 +1616,7 @@ describe('SettingsPage', () => {
 
     useSystemConfigMock.mockReturnValue({
       ...baseState,
-      activeCategory: 'base',
+      activeCategory: 'watchlist',
       hasDirty: true,
       dirtyCount: 1,
       getChangedItems: () => [{ key: 'STOCK_LIST', value: '600519,BHP.AX' }],
@@ -1826,10 +1845,10 @@ describe('SettingsPage', () => {
     const checkboxesBeforeDisable = screen.getAllByRole('checkbox');
     fireEvent.click(checkboxesBeforeDisable[0]);
 
-    // Switch to base, edit STOCK_LIST, and click top Save (server validation fails).
+    // Switch to watchlist, edit STOCK_LIST, and click top Save (server validation fails).
     useSystemConfigMock.mockReturnValue({
       ...stateWithTwoChannels,
-      activeCategory: 'base',
+      activeCategory: 'watchlist',
       hasDirty: true,
       dirtyCount: 1,
       getChangedItems: () => [{ key: 'STOCK_LIST', value: 'INVALID' }],
@@ -1890,10 +1909,10 @@ describe('SettingsPage', () => {
     fireEvent.click(await screen.findByRole('button', { name: /backup/i }));
     fireEvent.change(await screen.findByLabelText('渠道名称'), { target: { value: 'primary' } });
 
-    // Switch to base, edit STOCK_LIST, and click top Save.
+    // Switch to watchlist, edit STOCK_LIST, and click top Save.
     useSystemConfigMock.mockReturnValue({
       ...stateWithTwoChannels,
-      activeCategory: 'base',
+      activeCategory: 'watchlist',
       hasDirty: true,
       dirtyCount: 1,
       getChangedItems: () => [{ key: 'STOCK_LIST', value: '600519,AAPL' }],
@@ -1944,10 +1963,10 @@ describe('SettingsPage', () => {
       target: { value: 'https://relay.example/v1' },
     });
 
-    // Switch to base and edit STOCK_LIST, then trigger top Save.
+    // Switch to watchlist and edit STOCK_LIST, then trigger top Save.
     useSystemConfigMock.mockReturnValue({
       ...baseState,
-      activeCategory: 'base',
+      activeCategory: 'watchlist',
       hasDirty: true,
       dirtyCount: 1,
       getChangedItems: () => [{ key: 'STOCK_LIST', value: '600519,AAPL' }],
@@ -1994,7 +2013,7 @@ describe('SettingsPage', () => {
       severity: 'error' as const,
     };
     const baseState = buildSystemConfigState({
-      activeCategory: 'base',
+      activeCategory: 'watchlist',
       hasDirty: true,
       dirtyCount: 1,
       getChangedItems: () => [{ key: 'STOCK_LIST', value: 'BAD' }],
@@ -2130,7 +2149,7 @@ describe('SettingsPage', () => {
     expect(screen.getByRole('heading', { name: '选股' })).toBeInTheDocument();
 
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({
-      activeCategory: 'ai_model',
+      activeCategory: 'watchlist',
       itemsByCategory: {
         ...configState.itemsByCategory,
         base: baseItems,
@@ -2141,7 +2160,7 @@ describe('SettingsPage', () => {
     expect(screen.queryByRole('heading', { name: '选股' })).not.toBeInTheDocument();
 
     useSystemConfigMock.mockReturnValue(buildSystemConfigState({
-      activeCategory: 'data_source',
+      activeCategory: 'ai_model',
       itemsByCategory: {
         ...configState.itemsByCategory,
         base: baseItems,

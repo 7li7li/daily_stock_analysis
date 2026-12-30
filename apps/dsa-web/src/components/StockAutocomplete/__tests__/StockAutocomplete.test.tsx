@@ -3,7 +3,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, render, screen, fireEvent } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { useState } from 'react';
 import { UiLanguageProvider } from '../../../contexts/UiLanguageContext';
 import { UI_LANGUAGE_STORAGE_KEY } from '../../../utils/uiLanguage';
@@ -243,6 +243,50 @@ describe('StockAutocomplete', () => {
     );
 
     expect(screen.getByLabelText('当前股票')).toBeInTheDocument();
+  });
+
+  it('widens a narrow suggestion list while keeping it inside the viewport', async () => {
+    const originalWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    const getBoundingClientRect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      x: 200,
+      y: 100,
+      top: 100,
+      right: 350,
+      bottom: 140,
+      left: 200,
+      width: 150,
+      height: 40,
+      toJSON: () => ({}),
+    });
+
+    try {
+      autocompleteHookImpl = () => ({
+        query: '00012',
+        setQuery: vi.fn(),
+        suggestions: mockSuggestions,
+        isOpen: true,
+        highlightedIndex: -1,
+        setHighlightedIndex: vi.fn(),
+        highlightPrevious: vi.fn(),
+        highlightNext: vi.fn(),
+        handleSelect: vi.fn(),
+        close: vi.fn(),
+        reset: vi.fn(),
+        isComposing: false,
+        setIsComposing: vi.fn(),
+        runtimeFallback: false,
+        error: null,
+      });
+      render(<StockAutocomplete value="00012" onChange={mockOnChange} onSubmit={mockOnSubmit} />);
+
+      const listbox = await waitFor(() => screen.getByRole('listbox'));
+      expect(listbox.style.width).toBe('280px');
+      expect(listbox.style.left).toBe('98px');
+    } finally {
+      getBoundingClientRect.mockRestore();
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalWidth });
+    }
   });
 
   describe('fallback mode', () => {

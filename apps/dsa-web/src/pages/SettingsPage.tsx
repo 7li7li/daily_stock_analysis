@@ -820,6 +820,7 @@ const SettingsPage: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [settingsMode, setSettingsMode] = useState<'all' | 'essential'>('essential');
   const envBackupImportRef = useRef<HTMLInputElement | null>(null);
+  const pendingStockListFocusRef = useRef(false);
   const setupStatusRequestIdRef = useRef(0);
   const lastAppliedCategorySearchRef = useRef<string | null>(null);
   const {
@@ -972,7 +973,7 @@ const SettingsPage: React.FC = () => {
   const rawActiveItemMap = new Map(rawActiveItems.map((item) => [item.key, String(item.value ?? '')]));
   const aiModelItems = itemsByCategory.ai_model || [];
   const aiModelItemMap = new Map(aiModelItems.map((item) => [item.key, String(item.value ?? '')]));
-  const firstSetupStockCode = parseSetupStockList(getConfigItem(itemsByCategory.base || [], 'STOCK_LIST')?.value)[0] || '';
+  const firstSetupStockCode = parseSetupStockList(getConfigItem(itemsByCategory.watchlist || [], 'STOCK_LIST')?.value)[0] || '';
   const screeningItem = (itemsByCategory.base || []).find((item) => item.key === 'SCREENING_ENABLED');
   const screeningEnabled = String(screeningItem?.value ?? '').trim().toLowerCase() === 'true';
   const shouldShowFirstRunSetup = activeCategory === 'base';
@@ -1101,6 +1102,20 @@ const SettingsPage: React.FC = () => {
   const effectiveVisibleItems = settingsMode === 'essential' && essentialVisibleItems.length > 0
     ? essentialVisibleItems
     : visibleActiveItems;
+
+  useEffect(() => {
+    if (!pendingStockListFocusRef.current || activeCategory !== 'watchlist') {
+      return;
+    }
+    const node = document.getElementById('setting-STOCK_LIST');
+    if (!node) {
+      return;
+    }
+    pendingStockListFocusRef.current = false;
+    node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    node.focus({ preventScroll: true });
+  }, [activeCategory, effectiveVisibleItems]);
+
   const effectivePromptCacheAdvancedItems = settingsMode === 'essential' ? [] : promptCacheAdvancedItems;
   const hiddenEssentialCount = settingsMode === 'essential'
     ? Math.max(0, activeItems.length - effectiveVisibleItems.length)
@@ -1362,13 +1377,10 @@ const SettingsPage: React.FC = () => {
     }
   };
 
-  // Setup guide renders only under the base category, so switching category changes
-  // nothing here: scroll to the SettingsField control for STOCK_LIST and focus it.
+  // Let the category render before focusing the stock list field.
   const handleEditSetupStockList = () => {
-    setActiveCategory('base');
-    const node = document.getElementById('setting-STOCK_LIST');
-    node?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    node?.focus({ preventScroll: true });
+    pendingStockListFocusRef.current = true;
+    setActiveCategory('watchlist');
   };
 
   const handleRunSetupSmoke = async () => {
@@ -1939,7 +1951,7 @@ const SettingsPage: React.FC = () => {
               >
                 <IntelligentImport
                   stockListValue={
-                    (activeItems.find((i) => i.key === 'STOCK_LIST')?.value as string) ?? ''
+                    (itemsByCategory.watchlist?.find((i) => i.key === 'STOCK_LIST')?.value as string) ?? ''
                   }
                   configVersion={configVersion}
                   maskToken={maskToken}

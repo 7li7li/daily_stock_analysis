@@ -53,21 +53,21 @@ export function SuggestionsList({
           role="option"
           aria-selected={index === highlightedIndex}
           className={cn(
-            'px-4 py-1 cursor-pointer flex items-center justify-between',
+            'min-w-0 gap-3 px-4 py-1 cursor-pointer flex items-center justify-between',
             'hover:bg-[var(--autocomplete-hover-bg)]/25',
             index === highlightedIndex && 'bg-[var(--autocomplete-hover-bg)]/25',
           )}
           onClick={() => onSelect(suggestion)}
           onMouseEnter={() => onMouseEnter(index)}
         >
-          <div className="flex items-center gap-3">
+          <div className="flex min-w-0 flex-1 items-center gap-3">
             <MarketBadge market={suggestion.market} language={language} />
 
-            <div className="flex flex-col">
-              <span className="text-sm font-medium text-primary-text">
+            <div className="flex min-w-0 flex-col">
+              <span className="truncate text-sm font-medium text-primary-text">
                 {suggestion.nameZh}
               </span>
-              <span className="text-sm text-secondary-text">
+              <span className="truncate text-sm text-secondary-text">
                 {suggestion.displayCode}
               </span>
             </div>

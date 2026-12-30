@@ -4,6 +4,7 @@ import type { UiLanguage } from '../i18n/uiText';
 const categoryTitleMap: Record<UiLanguage, Record<SystemConfigCategory, string>> = {
   zh: {
   base: '基础设置',
+  watchlist: '自选股',
   data_source: '数据源',
   ai_model: 'AI 模型',
   notification: '通知渠道',
@@ -14,6 +15,7 @@ const categoryTitleMap: Record<UiLanguage, Record<SystemConfigCategory, string>>
   },
   en: {
     base: 'Base settings',
+    watchlist: 'Watchlist',
     data_source: 'Data sources',
     ai_model: 'AI models',
     notification: 'Notifications',
@@ -26,7 +28,8 @@ const categoryTitleMap: Record<UiLanguage, Record<SystemConfigCategory, string>>
 
 const categoryDescriptionMap: Record<UiLanguage, Partial<Record<SystemConfigCategory, string>>> = {
   zh: {
-  base: '管理自选股与基础运行参数。',
+  base: '管理基础运行参数。',
+  watchlist: '管理分析和报告使用的自选股列表。',
   data_source: '管理行情数据源与优先级策略。',
   ai_model: '管理模型服务、模型名称与推理参数。',
   notification: '管理机器人、Webhook 和消息推送配置。',
@@ -36,7 +39,8 @@ const categoryDescriptionMap: Record<UiLanguage, Partial<Record<SystemConfigCate
   uncategorized: '其他未归类的配置项。',
   },
   en: {
-    base: 'Manage watchlists and base runtime parameters.',
+    base: 'Manage foundational runtime parameters.',
+    watchlist: 'Manage the stock list used by analysis and reports.',
     data_source: 'Manage market data sources and priority strategies.',
     ai_model: 'Manage model services, model names, and inference parameters.',
     notification: 'Manage bots, webhooks, and notification delivery.',
@@ -157,6 +161,8 @@ const fieldTitleMap: Record<string, string> = {
   NOTIFICATION_REPORT_CHANNELS: '报告通知渠道',
   NOTIFICATION_ALERT_CHANNELS: '告警通知渠道',
   NOTIFICATION_SYSTEM_ERROR_CHANNELS: '系统错误通知渠道',
+  NOTIFICATION_TRADING_SIGNAL_CHANNELS: '信号通知渠道',
+  TRADING_SIGNALS_ENABLED: '启用信号',
   NOTIFICATION_DEDUP_TTL_SECONDS: '通知去重窗口（秒）',
   NOTIFICATION_COOLDOWN_SECONDS: '通知冷却时间（秒）',
   NOTIFICATION_QUIET_HOURS: '通知静默时段',
@@ -336,6 +342,8 @@ const fieldDescriptionMap: Record<string, string> = {
   NOTIFICATION_REPORT_CHANNELS: '报告类通知默认发送渠道，多个值用英文逗号分隔。',
   NOTIFICATION_ALERT_CHANNELS: '告警类通知默认发送渠道，多个值用英文逗号分隔。',
   NOTIFICATION_SYSTEM_ERROR_CHANNELS: '系统错误通知默认发送渠道，多个值用英文逗号分隔。',
+  NOTIFICATION_TRADING_SIGNAL_CHANNELS: '信号默认发送渠道，多个值用英文逗号分隔。留空时只在页面保存和展示，不推送通知。',
+  TRADING_SIGNALS_ENABLED: '启用独立信号分类的后台评估，默认关闭。',
   NOTIFICATION_DEDUP_TTL_SECONDS: '通知去重时间窗口（秒），窗口内相同内容可抑制重复发送。',
   NOTIFICATION_COOLDOWN_SECONDS: '通知冷却时间（秒），避免短时间内频繁打扰。',
   NOTIFICATION_QUIET_HOURS: '通知静默时段配置，静默期内仅发送关键消息。',

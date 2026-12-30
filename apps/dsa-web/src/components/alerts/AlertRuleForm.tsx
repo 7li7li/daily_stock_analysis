@@ -29,6 +29,7 @@ import {
   ALERT_THRESHOLD_DIRECTION_OPTIONS,
 } from '../../locales/featureText';
 import { validateStockCode } from '../../utils/validation';
+import { StockAutocomplete } from '../StockAutocomplete';
 import { Button, Card, Checkbox, Input, Select } from '../common';
 
 const SYMBOL_ALERT_TYPE_OPTIONS = [
@@ -130,6 +131,7 @@ export const AlertRuleForm: React.FC<AlertRuleFormProps> = ({ onSubmit, isSubmit
   const [name, setName] = useState('');
   const [targetScope, setTargetScope] = useState<AlertTargetScope>('single_symbol');
   const [target, setTarget] = useState('');
+  const [selectedTargetCode, setSelectedTargetCode] = useState<string | null>(null);
   const [portfolioTarget, setPortfolioTarget] = useState('all');
   const [marketRegion, setMarketRegion] = useState<MarketRegion>('cn');
   const [accounts, setAccounts] = useState<PortfolioAccountItem[]>([]);
@@ -370,6 +372,8 @@ export const AlertRuleForm: React.FC<AlertRuleFormProps> = ({ onSubmit, isSubmit
     const nextScope = value as AlertTargetScope;
     const nextType = defaultAlertTypeForScope(nextScope);
     setTargetScope(nextScope);
+    setTarget('');
+    setSelectedTargetCode(null);
     setAlertType(nextType);
     setPortfolioTarget('all');
     setMarketRegion('cn');
@@ -382,7 +386,7 @@ export const AlertRuleForm: React.FC<AlertRuleFormProps> = ({ onSubmit, isSubmit
     if (isSubmitting || submittingRef.current) return;
     let resolvedTarget = target.trim();
     if (targetScope === 'single_symbol') {
-      const targetValidation = validateStockCode(target);
+      const targetValidation = validateStockCode(selectedTargetCode ?? target);
       if (!targetValidation.valid) {
         setFormError(language === 'en' ? text.invalidStockCode : (targetValidation.message ?? text.invalidStockCode));
         return;
@@ -420,6 +424,7 @@ export const AlertRuleForm: React.FC<AlertRuleFormProps> = ({ onSubmit, isSubmit
     if (!mountedRef.current || submitted === false) return;
     setName('');
     setTarget('');
+    setSelectedTargetCode(null);
     setPortfolioTarget('all');
     setMarketRegion('cn');
     setPrice('');
@@ -442,13 +447,23 @@ export const AlertRuleForm: React.FC<AlertRuleFormProps> = ({ onSubmit, isSubmit
   const renderTargetControl = () => {
     if (targetScope === 'single_symbol') {
       return (
-        <Input
-          label={text.targetCode}
-          value={target}
-          onChange={(event) => setTarget(event.target.value)}
-          placeholder="600519 / AAPL / hk00700"
-          disabled={isSubmitting}
-        />
+        <div>
+          <label className="mb-1 block text-sm font-medium text-secondary-text">{text.targetCode}</label>
+          <StockAutocomplete
+            value={target}
+            onChange={(value) => {
+              setTarget(value);
+              setSelectedTargetCode(null);
+            }}
+            onSubmit={(code, _name, _source, metadata) => {
+              setTarget(metadata?.displayCode ?? code);
+              setSelectedTargetCode(code);
+            }}
+            placeholder="600519 / AAPL / hk00700"
+            disabled={isSubmitting}
+            ariaLabel={text.targetCode}
+          />
+        </div>
       );
     }
     if (targetScope === 'watchlist') {

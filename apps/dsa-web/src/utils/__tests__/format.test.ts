@@ -188,8 +188,10 @@ describe('UI language-aware formatters', () => {
     const expectedEnDateTime = formatDateTime(sampleIso, 'en');
 
     const RenderPhaseDateChild = () => {
-      const { setLanguage, t } = useUiLanguage();
-      const formatted = React.useMemo(() => formatDateTime(sampleIso), [t]);
+      const { language, setLanguage } = useUiLanguage();
+      // The no-argument formatter reads the active-tab language registered by the provider.
+      // eslint-disable-next-line react-hooks/exhaustive-deps -- language invalidates this memo when that external locale changes.
+      const formatted = React.useMemo(() => formatDateTime(sampleIso), [language]);
       return React.createElement(
         React.Fragment,
         null,

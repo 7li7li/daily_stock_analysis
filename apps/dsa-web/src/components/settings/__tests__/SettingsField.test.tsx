@@ -59,7 +59,7 @@ describe('SettingsField', () => {
           schema: {
             key: 'STOCK_LIST',
             title: 'Stock List',
-            category: 'base',
+            category: 'watchlist',
             dataType: 'string',
             uiControl: 'text',
             isSensitive: false,
@@ -554,7 +554,7 @@ describe('SettingsField', () => {
             options: [],
             validation: {},
             displayOrder: 1,
-            helpKey: 'settings.base.STOCK_LIST',
+            helpKey: 'settings.watchlist.STOCK_LIST',
             examples: ['STOCK_LIST=600519,300750,002594'],
             docs: [
               {

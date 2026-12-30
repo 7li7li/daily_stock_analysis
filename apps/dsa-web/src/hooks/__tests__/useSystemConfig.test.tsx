@@ -62,7 +62,7 @@ const sampleConfig = {
       isMasked: false,
       schema: {
         key: 'STOCK_LIST',
-        category: 'base',
+        category: 'watchlist',
         dataType: 'string',
         uiControl: 'textarea',
         isSensitive: false,
@@ -1019,7 +1019,7 @@ describe('useSystemConfig', () => {
     expect(result.current.configVersion).toBe('v3');
     expect(result.current.serverItems.find((item) => item.key === 'STOCK_LIST')?.value).toBe('SH600519,AAPL');
     expect(
-      result.current.itemsByCategory.base?.find((item) => item.key === 'STOCK_LIST')?.value,
+      result.current.itemsByCategory.watchlist?.find((item) => item.key === 'STOCK_LIST')?.value,
     ).toBe('SH600519,AAPL');
     expect(result.current.hasDirty).toBe(false);
     expect(result.current.getChangedItems()).toEqual([]);
