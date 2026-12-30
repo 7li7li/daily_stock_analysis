@@ -171,6 +171,22 @@ class TestScreeningFieldsRegistered(unittest.TestCase):
         self.assertNotIn("SCREENING_ENABLED", categories["data_source"])
 
 
+class TestWatchlistSettingsCategory(unittest.TestCase):
+    def test_stock_list_is_in_its_own_category(self):
+        field = get_field_definition("STOCK_LIST")
+        self.assertEqual(field["category"], "watchlist")
+        self.assertEqual(field["help_key"], "settings.watchlist.STOCK_LIST")
+
+        schema = build_schema_response()
+        categories = {
+            category["category"]: {item["key"] for item in category["fields"]}
+            for category in schema["categories"]
+        }
+        self.assertIn("STOCK_LIST", categories["watchlist"])
+        self.assertNotIn("STOCK_LIST", categories["base"])
+        self.assertIn("SCREENING_ENABLED", categories["base"])
+
+
 class TestLLMUsageHMACFieldsRegistered(unittest.TestCase):
     def test_secret_is_sensitive_password_field(self):
         field = get_field_definition("LLM_USAGE_HMAC_SECRET")
@@ -261,7 +277,7 @@ class TestGenerationBackendFieldsRegistered(unittest.TestCase):
     def test_schema_response_groups_generation_backend_fields(self):
         schema = build_schema_response()
         self.assertEqual(schema["schema_version"], SCHEMA_VERSION)
-        self.assertEqual(SCHEMA_VERSION, "2026-06-29-claude-code-cli-backend")
+        self.assertEqual(SCHEMA_VERSION, "2026-12-26-watchlist-settings-category")
 
         categories = {
             category["category"]: {field["key"] for field in category["fields"]}
@@ -516,7 +532,7 @@ class TestSettingsHelpMetadata(unittest.TestCase):
             for field in category["fields"]
         }
 
-        self.assertEqual(fields["STOCK_LIST"]["help_key"], "settings.base.STOCK_LIST")
+        self.assertEqual(fields["STOCK_LIST"]["help_key"], "settings.watchlist.STOCK_LIST")
         self.assertIn("docs/full-guide.md", fields["STOCK_LIST"]["docs"][0]["href"])
 
     def test_admin_auth_help_is_read_only_in_generic_settings(self):

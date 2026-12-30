@@ -15,7 +15,7 @@ export interface SettingsHelpContent {
 type SettingsHelpMap = Record<string, SettingsHelpContent>;
 
 const settingsHelpZhCN: SettingsHelpMap = {
-  'settings.base.STOCK_LIST': {
+  'settings.watchlist.STOCK_LIST': {
     title: '自选股列表',
     summary: '配置需要分析的股票代码列表，是手动分析、定时任务和通知报告的基础输入。',
     usage: '多个股票代码推荐使用英文逗号分隔；从表格或聊天中粘贴时，也会识别中文逗号、顿号、分号、空格和换行，并在保存后规范为英文逗号。',
@@ -1298,15 +1298,16 @@ const settingsHelpZhCN: SettingsHelpMap = {
   'settings.notification.channel_routing': {
     title: '通知渠道路由',
     summary: '为不同类型的通知指定目标推送渠道。',
-    usage: '三个路由字段分别控制报告推送、告警推送和系统错误推送的目标渠道。使用英文逗号分隔渠道名；留空则推送到所有已配置渠道。',
+    usage: '四个路由字段分别控制报告、告警、系统错误和交易信号推送的目标渠道。使用英文逗号分隔渠道名。报告、告警和系统错误路由留空时沿用对应的默认路由；信号渠道留空时只保存和展示信号，不发送通知。',
     valueNotes: [
       'NOTIFICATION_REPORT_CHANNELS 控制日常分析报告推送渠道。',
       'NOTIFICATION_ALERT_CHANNELS 控制事件告警推送渠道。',
       'NOTIFICATION_SYSTEM_ERROR_CHANNELS 控制系统错误推送渠道。',
+      'NOTIFICATION_TRADING_SIGNAL_CHANNELS 控制信号推送渠道。',
       '可用渠道取决于已配置的通知渠道（如 email、feishu、telegram 等）。',
     ],
     impact: ['影响不同通知类型的推送目标。'],
-    notes: ['指定的渠道必须已完成对应配置，否则不会生效。'],
+    notes: ['指定的渠道必须已完成对应配置，否则不会生效。信号推送还需要启用 TRADING_SIGNALS_ENABLED 后台监控。'],
   },
   'settings.notification.dedup': {
     title: '通知去重与冷却',
@@ -1415,7 +1416,7 @@ const settingsHelpZhCN: SettingsHelpMap = {
 };
 
 const settingsHelpEnUS: SettingsHelpMap = {
-  'settings.base.STOCK_LIST': {
+  'settings.watchlist.STOCK_LIST': {
     title: 'Watchlist',
     summary: 'Defines the stock codes used by analysis jobs and notification reports.',
     usage: 'English commas are recommended. Pasted Chinese commas, enumeration commas, semicolons, spaces, and newlines are also recognized and normalized to English commas when saved.',
@@ -2652,15 +2653,16 @@ const settingsHelpEnUS: SettingsHelpMap = {
   'settings.notification.channel_routing': {
     title: 'Notification Channel Routing',
     summary: 'Specifies target push channels for different notification types.',
-    usage: 'Three routing fields control the target channels for report pushes, alert pushes, and system error pushes. Use comma-separated channel names. Leave empty to push to all configured channels.',
+    usage: 'Four routing fields control target channels for report, alert, system error, and trading-signal pushes. Use comma-separated channel names. Empty report, alert, and system-error routes use their existing default routing. An empty trading-signal route stores and displays signals without sending notifications.',
     valueNotes: [
       'NOTIFICATION_REPORT_CHANNELS controls daily analysis report delivery.',
       'NOTIFICATION_ALERT_CHANNELS controls event alert delivery.',
       'NOTIFICATION_SYSTEM_ERROR_CHANNELS controls system error delivery.',
+      'NOTIFICATION_TRADING_SIGNAL_CHANNELS controls signal delivery.',
       'Available channels depend on configured notification channels (e.g. email, feishu, telegram).',
     ],
     impact: ['Affects the push targets for different notification types.'],
-    notes: ['Specified channels must be properly configured, or they will not work.'],
+    notes: ['Specified channels must be properly configured, or they will not work. Trading-signal delivery also requires the TRADING_SIGNALS_ENABLED background monitor.'],
   },
   'settings.notification.dedup': {
     title: 'Notification Dedup & Cooldown',

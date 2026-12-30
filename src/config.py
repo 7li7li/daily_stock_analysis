@@ -1599,6 +1599,8 @@ class Config:
     notification_report_channels: List[str] = field(default_factory=list)
     notification_alert_channels: List[str] = field(default_factory=list)
     notification_system_error_channels: List[str] = field(default_factory=list)
+    notification_trading_signal_channels: List[str] = field(default_factory=list)
+    trading_signals_enabled: bool = False
 
     # 通知降噪机制（Issue #1200 P4）：默认全部关闭，仅对静态通知渠道生效
     notification_dedup_ttl_seconds: int = 0
@@ -2619,6 +2621,10 @@ class Config:
             notification_system_error_channels=parse_notification_route_channels(
                 os.getenv('NOTIFICATION_SYSTEM_ERROR_CHANNELS')
             ),
+            notification_trading_signal_channels=parse_notification_route_channels(
+                os.getenv('NOTIFICATION_TRADING_SIGNAL_CHANNELS', '')
+            ),
+            trading_signals_enabled=os.getenv('TRADING_SIGNALS_ENABLED', 'false').lower() == 'true',
             notification_dedup_ttl_seconds=parse_env_int(
                 os.getenv('NOTIFICATION_DEDUP_TTL_SECONDS'),
                 0,

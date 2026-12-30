@@ -36,6 +36,31 @@ from src.services.runtime_scheduler import (
 )
 
 
+class TradingSignalBackgroundTaskTestCase(unittest.TestCase):
+    def test_enabled_signals_add_a_one_minute_background_task(self) -> None:
+        config = SimpleNamespace(trading_signals_enabled=True)
+        service = RuntimeSchedulerService(config_provider=lambda: config)
+        signal_task = MagicMock()
+        with patch("src.services.trading_signal_service.TradingSignalService") as service_class:
+            service_class.return_value.run_once = signal_task
+            tasks = service._current_background_tasks(config)
+
+        trading_task = next(task for task in tasks if task["name"] == "trading_signal_monitor")
+        self.assertEqual(trading_task["interval_seconds"], 60)
+        self.assertTrue(trading_task["run_immediately"])
+        trading_task["task"]()
+        signal_task.assert_called_once_with()
+
+    def test_disabled_signals_do_not_add_a_background_task(self) -> None:
+        config = SimpleNamespace(trading_signals_enabled=False)
+        service = RuntimeSchedulerService(config_provider=lambda: config)
+
+        self.assertNotIn(
+            "trading_signal_monitor",
+            [task["name"] for task in service._current_background_tasks(config)],
+        )
+
+
 class _FakeJob:
     def __init__(self, schedule_module):
         self._schedule_module = schedule_module
@@ -728,7 +753,7 @@ class RuntimeSchedulerServiceTestCase(unittest.TestCase):
         }
 
         with self.assertRaises(HTTPException) as captured:
-            run_scheduler_now(scheduler=scheduler)
+            run_scheduler_now(request=None, scheduler=scheduler)
 
         self.assertEqual(captured.exception.status_code, 409)
         self.assertEqual(captured.exception.detail["error"], "scheduler_busy")

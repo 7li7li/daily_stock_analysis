@@ -45,6 +45,11 @@ NOTIFICATION_ROUTE_CONFIGS: Dict[str, Dict[str, str]] = {
         "config_attr": "notification_system_error_channels",
         "description": "Routes future system error notifications.",
     },
+    "trading_signal": {
+        "env_key": "NOTIFICATION_TRADING_SIGNAL_CHANNELS",
+        "config_attr": "notification_trading_signal_channels",
+        "description": "Routes deterministic trading signal notifications.",
+    },
 }
 
 

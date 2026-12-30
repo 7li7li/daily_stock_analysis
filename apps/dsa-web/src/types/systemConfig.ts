@@ -1,5 +1,6 @@
 export type SystemConfigCategory =
   | 'base'
+  | 'watchlist'
   | 'data_source'
   | 'ai_model'
   | 'notification'

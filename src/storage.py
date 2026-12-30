@@ -1177,6 +1177,55 @@ class AlertCooldownRecord(SaaSUserOwnedMixin, Base):
     )
 
 
+class TradingSignalEventRecord(SaaSUserOwnedMixin, Base):
+    """Persisted deterministic trading-signal event."""
+
+    __tablename__ = 'trading_signal_events'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    owner_key = Column(String(64), nullable=False, default='__local__', index=True)
+    stock_code = Column(String(16), nullable=False, index=True)
+    signal_period = Column(String(16), nullable=False, index=True)
+    signal_type = Column(String(32), nullable=False, index=True)
+    stage = Column(String(32), nullable=False)
+    reason = Column(Text, nullable=False)
+    metrics_json = Column(Text, nullable=False, default='{}')
+    data_source = Column(String(64))
+    data_timestamp = Column(DateTime, index=True)
+    trading_date = Column(Date, index=True)
+    rule_version = Column(String(32), nullable=False, default='v1')
+    created_at = Column(DateTime, default=datetime.now, index=True)
+
+    __table_args__ = (
+        UniqueConstraint(
+            'owner_key', 'stock_code', 'signal_period', 'signal_type', 'data_timestamp', 'rule_version',
+            name='uix_trading_signal_event_identity',
+        ),
+        Index('ix_trading_signal_event_time', 'signal_period', 'created_at'),
+    )
+
+
+class TradingSignalNotificationRecord(SaaSUserOwnedMixin, Base):
+    """Per-channel delivery result for a trading-signal event."""
+
+    __tablename__ = 'trading_signal_notifications'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    owner_key = Column(String(64), nullable=False, default='__local__', index=True)
+    event_id = Column(Integer, ForeignKey('trading_signal_events.id', ondelete='CASCADE'), nullable=False, index=True)
+    channel = Column(String(32), nullable=False, index=True)
+    success = Column(Boolean, nullable=False, default=False, index=True)
+    error_code = Column(String(64))
+    retryable = Column(Boolean, nullable=False, default=False)
+    latency_ms = Column(Integer)
+    diagnostics = Column(Text)
+    created_at = Column(DateTime, default=datetime.now, index=True)
+
+    __table_args__ = (
+        UniqueConstraint('event_id', 'channel', name='uix_trading_signal_notification_event_channel'),
+    )
+
+
 class DecisionSignalRecord(SaaSUserOwnedMixin, Base):
     """Persisted AI decision signal asset for Issue #1390 P1."""
 
@@ -1586,6 +1635,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             self._ensure_schema_migration_record()
             self._ensure_intelligence_items_unique_index()
             self._ensure_saas_schema()
+            self._ensure_trading_signal_schema()
 
             self._initialized = True
             logger.info(f"Database initialization completed: {db_url}")
@@ -1755,7 +1805,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             "conversation_summaries", "agent_provider_turns", "llm_usage", "alert_rules",
             "alert_triggers", "alert_notifications", "alert_cooldowns", "decision_signals",
             "decision_signal_outcomes", "decision_signal_feedback", "skill_opinion_samples",
-            "skill_opinion_outcomes",
+            "skill_opinion_outcomes", "trading_signal_events", "trading_signal_notifications",
         )
         for table_name in owned_tables:
             if not inspect(self._engine).has_table(table_name):
@@ -1779,6 +1829,41 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         self._ensure_schema_migration_record(
             "2026-12-20-saas-user-isolation-v1",
             "Additive SaaS identity, subscription, session, quota, and tenant ownership schema",
+        )
+
+    def _ensure_trading_signal_schema(self) -> None:
+        """Additive migration for trading-signal tables created by earlier builds."""
+        if not self._is_sqlite_engine:
+            return
+        for table_name, columns in {
+            TradingSignalEventRecord.__tablename__: {
+                "owner_key": "VARCHAR(64) NOT NULL DEFAULT '__local__'",
+            },
+            TradingSignalNotificationRecord.__tablename__: {
+                "owner_key": "VARCHAR(64) NOT NULL DEFAULT '__local__'",
+            },
+        }.items():
+            if not inspect(self._engine).has_table(table_name):
+                continue
+            existing = {column["name"] for column in inspect(self._engine).get_columns(table_name)}
+            for name, sql_type in columns.items():
+                if name in existing:
+                    continue
+                try:
+                    with self._engine.begin() as connection:
+                        connection.exec_driver_sql(f"ALTER TABLE {table_name} ADD COLUMN {name} {sql_type}")
+                except OperationalError as exc:
+                    if not self._is_sqlite_duplicate_column_error(exc, name):
+                        raise
+        if inspect(self._engine).has_table(TradingSignalEventRecord.__tablename__):
+            with self._engine.begin() as connection:
+                connection.exec_driver_sql(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uix_trading_signal_event_identity "
+                    "ON trading_signal_events (owner_key, stock_code, signal_period, signal_type, data_timestamp, rule_version)"
+                )
+        self._ensure_schema_migration_record(
+            "2026-12-26-trading-signals-v2",
+            "Additive trading signal owner and notification delivery schema",
         )
 
     def _ensure_decision_signal_profile_schema(self) -> None:

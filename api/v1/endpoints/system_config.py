@@ -80,7 +80,7 @@ def get_scheduler_status(
     description="Trigger one isolated analysis run through the current runtime scheduler service.",
 )
 def run_scheduler_now(
-    request: Request,
+    request: Request = None,
     scheduler: RuntimeSchedulerService = Depends(get_runtime_scheduler_service),
 ) -> dict:
     """Trigger one runtime scheduled analysis run."""

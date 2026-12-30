@@ -96,6 +96,23 @@ describe('SidebarNav', () => {
     expect(alertsLink).toHaveClass('font-medium');
   });
 
+  it('places trading signals between backtest and alerts', () => {
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <SidebarNav />
+      </MemoryRouter>,
+    );
+
+    const researchLinks = screen.getAllByRole('link');
+    const backtestIndex = researchLinks.findIndex((link) => link.getAttribute('href') === '/backtest');
+    const tradingSignalsIndex = researchLinks.findIndex((link) => link.getAttribute('href') === '/trading-signals');
+    const alertsIndex = researchLinks.findIndex((link) => link.getAttribute('href') === '/alerts');
+
+    expect(backtestIndex).toBeGreaterThanOrEqual(0);
+    expect(backtestIndex).toBeLessThan(tradingSignalsIndex);
+    expect(tradingSignalsIndex).toBeLessThan(alertsIndex);
+  });
+
   it('renders the AI signals navigation item and marks it active', () => {
     render(
       <MemoryRouter initialEntries={['/decision-signals']}>

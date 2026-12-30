@@ -2508,6 +2508,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "run_immediately": True,
                     "name": "agent_event_monitor",
                 })
+            if getattr(config, 'trading_signals_enabled', False):
+                from src.services.trading_signal_service import TradingSignalService
+
+                def trading_signal_task():
+                    TradingSignalService().run_once()
+
+                background_tasks.append({
+                    "task": trading_signal_task,
+                    "interval_seconds": 60,
+                    "run_immediately": True,
+                    "name": "trading_signal_monitor",
+                })
 
             schedule_kwargs = {
                 "task": scheduled_task,

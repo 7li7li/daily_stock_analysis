@@ -936,9 +936,20 @@ class RuntimeSchedulerService:
 
         if saas_enabled():
             return []
-        if self._background_tasks_provider is not None:
-            return self._background_tasks_provider(config)
-        return self._current_agent_event_monitor_background_tasks(config)
+        entries = (
+            self._background_tasks_provider(config)
+            if self._background_tasks_provider is not None
+            else self._current_agent_event_monitor_background_tasks(config)
+        )
+        if getattr(config, "trading_signals_enabled", False):
+            from src.services.trading_signal_service import TradingSignalService
+            entries.append({
+                "task": lambda: TradingSignalService().run_once(),
+                "interval_seconds": 60,
+                "run_immediately": True,
+                "name": "trading_signal_monitor",
+            })
+        return entries
 
     def _current_agent_event_monitor_background_tasks(self, config: Config) -> List[Dict[str, Any]]:
         name = "agent_event_monitor"

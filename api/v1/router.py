@@ -21,6 +21,7 @@ from api.v1.endpoints import (
     backtest,
     data,
     decision_signals,
+    trading_signals,
     health,
     history,
     intelligence,
@@ -98,6 +99,17 @@ router.include_router(
     decision_signals.router,
     prefix="/decision-signals",
     tags=["DecisionSignals"]
+)
+
+router.include_router(
+    trading_signals.router,
+    prefix="/trading-signals",
+    tags=["TradingSignals"],
+)
+router.include_router(
+    trading_signals.router,
+    prefix="/signals",
+    tags=["Signals"],
 )
 
 router.include_router(

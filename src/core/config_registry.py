@@ -17,14 +17,20 @@ from src.config import (
 from src.notification_noise import NOTIFICATION_SEVERITIES
 from src.notification_routing import ROUTABLE_NOTIFICATION_CHANNELS
 
-SCHEMA_VERSION = "2026-06-29-claude-code-cli-backend"
+SCHEMA_VERSION = "2026-12-26-watchlist-settings-category"
 
 _CATEGORY_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "category": "base",
         "title": "Base Settings",
-        "description": "Watchlist and foundational application settings.",
+        "description": "Foundational application settings.",
         "display_order": 10,
+    },
+    {
+        "category": "watchlist",
+        "title": "Watchlist",
+        "description": "Stock codes used by analysis and reporting.",
+        "display_order": 12,
     },
     {
         "category": "ai_model",
@@ -71,6 +77,9 @@ _CATEGORY_DEFINITIONS: List[Dict[str, Any]] = [
 ]
 
 WEB_SETTINGS_HIDDEN_FROM_UI = {
+    # SaaS mode changes the application's authentication and tenant model at
+    # startup, so it must be configured through the deployment environment.
+    "SAAS_MODE",
     # Optional FXMacroData authorization is read from the process environment
     # when a tool runs; it is not a Web settings or model-input field.
     "FXMACRODATA_API_KEY",
@@ -92,7 +101,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
     "STOCK_LIST": {
         "title": "Stock List",
         "description": "Watchlist stock codes. English commas are recommended; common pasted separators are normalized on save.",
-        "category": "base",
+        "category": "watchlist",
         "data_type": "array",
         "ui_control": "textarea",
         "is_sensitive": False,
@@ -102,7 +111,7 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
         "options": [],
         "validation": {"min_items": 1},
         "display_order": 10,
-        "help_key": "settings.base.STOCK_LIST",
+        "help_key": "settings.watchlist.STOCK_LIST",
         "examples": [
             "STOCK_LIST=600519,300750,002594",
             "STOCK_LIST=600519,hk00700,AAPL",
@@ -3126,6 +3135,42 @@ _FIELD_DEFINITIONS: Dict[str, Dict[str, Any]] = {
                 "href": "https://github.com/ZhuLinsen/daily_stock_analysis/blob/main/docs/notifications.md",
             },
         ],
+        "warning_codes": [],
+    },
+    "NOTIFICATION_TRADING_SIGNAL_CHANNELS": {
+        "title": "Trading Signal Notification Channels",
+        "description": "Comma-separated route for deterministic trading signals. Empty stores and displays signals without sending notifications.",
+        "category": "notification",
+        "data_type": "array",
+        "ui_control": "textarea",
+        "is_sensitive": False,
+        "is_required": False,
+        "is_editable": True,
+        "default_value": "",
+        "options": [{"label": channel, "value": channel} for channel in ROUTABLE_NOTIFICATION_CHANNELS],
+        "validation": {"allowed_values": list(ROUTABLE_NOTIFICATION_CHANNELS), "delimiter": ","},
+        "display_order": 65,
+        "help_key": "settings.notification.channel_routing",
+        "examples": ["NOTIFICATION_TRADING_SIGNAL_CHANNELS=feishu,telegram", "NOTIFICATION_TRADING_SIGNAL_CHANNELS="],
+        "docs": [{"label": "交易信号专题", "href": "https://github.com/ZhuLinsen/daily_stock_analysis/blob/main/docs/trading-signals.md"}],
+        "warning_codes": [],
+    },
+    "TRADING_SIGNALS_ENABLED": {
+        "title": "Trading Signals Enabled",
+        "description": "Enable the independent daily and intraday trading signal monitor.",
+        "category": "system",
+        "data_type": "boolean",
+        "ui_control": "switch",
+        "is_sensitive": False,
+        "is_required": False,
+        "is_editable": True,
+        "default_value": "false",
+        "options": [],
+        "validation": {},
+        "display_order": 66,
+        "help_key": "settings.notification.channel_routing",
+        "examples": ["TRADING_SIGNALS_ENABLED=true", "TRADING_SIGNALS_ENABLED=false"],
+        "docs": [{"label": "交易信号专题", "href": "https://github.com/ZhuLinsen/daily_stock_analysis/blob/main/docs/trading-signals.md"}],
         "warning_codes": [],
     },
     "NOTIFICATION_DEDUP_TTL_SECONDS": {

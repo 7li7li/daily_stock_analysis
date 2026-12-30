@@ -149,7 +149,7 @@ class SystemConfigApiTestCase(unittest.TestCase):
         item_map = {item["key"]: item for item in payload["items"]}
         stock_schema = item_map["STOCK_LIST"]["schema"]
 
-        self.assertEqual(stock_schema["help_key"], "settings.base.STOCK_LIST")
+        self.assertEqual(stock_schema["help_key"], "settings.watchlist.STOCK_LIST")
         self.assertTrue(stock_schema["examples"])
         self.assertTrue(stock_schema["docs"])
 
